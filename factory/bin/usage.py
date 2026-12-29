@@ -1,15 +1,21 @@
-"""Token counts for the factory's jobs, read from Copilot Chat's debug logs.
+"""Token counts for the factory's jobs, read from the logs Copilot keeps on this computer.
 
-Copilot Chat writes these logs when the VS Code setting
+VS Code runs a chat in one of two ways, and each has its own log:
+
+Copilot's agent host always writes `~/.copilot/session-state/<session>/events.jsonl`:
+one file per chat, with a `session.usage_record` for every model call. Events of a
+subagent carry its `agentId`.
+
+The Copilot Chat extension writes logs only while the VS Code setting
 `github.copilot.chat.agentDebugLog.fileLogging.enabled` is on. Each chat gets a
 folder under `workspaceStorage/<hash>/GitHub.copilot-chat/debug-logs/`:
 
   main.jsonl                          the chat itself: the factory agent
   runSubagent-<agent>-<session>.jsonl one per subagent it started
 
-Every `llm_request` line carries the token counts the model reported. Nothing
-here is estimated: a call without counts is reported as uncounted. `input`
-includes `cached`, so a total is input + output.
+The counts are the ones the model reported. Nothing here is estimated: a call
+without counts is reported as uncounted. `input` includes `cached`, so a total
+is input + output.
 
 Copilot deletes old logs and trims long ones, so `merge` keeps what was already
 recorded when a log has shrunk. Only counts, model names and times are kept, never
@@ -46,6 +52,12 @@ def storage_dirs():
         yield home / server / "data/User/workspaceStorage"
 
 
+def related(folder, repo):
+    """Whether a chat opened on this folder can be about this repo."""
+    folder = Path(os.path.realpath(folder))
+    return folder == repo or folder in repo.parents or repo in folder.parents
+
+
 def opened(workspace, repo):
     """True or False when the VS Code window was on this repo or not, None when it can't be told."""
     try:
@@ -54,8 +66,7 @@ def opened(workspace, repo):
         return None
     if not uri:
         return None  # a multi-root workspace
-    folder = Path(os.path.realpath(unquote(urlsplit(uri).path)))
-    return folder == repo or folder in repo.parents or repo in folder.parents
+    return related(unquote(urlsplit(uri).path), repo)
 
 
 def sessions(repo):
@@ -73,11 +84,22 @@ def sessions(repo):
                 yield session, ours
 
 
+def host_logs(repo):
+    """The agent host's logs of the chats that ran on this repo."""
+    home = Path(os.environ.get("COPILOT_HOME") or Path.home() / ".copilot")
+    for path in sorted(home.glob("session-state/*/events.jsonl")):
+        start = next(host_events(path, "session.start"), {"data": {}})
+        cwd = (start["data"].get("context") or {}).get("cwd")
+        if cwd and related(cwd, repo):
+            yield path
+
+
 # ---- Reading a log ---------------------------------------------------------
 
 
-def events(path, *types):
-    """The log's events of these types. Lines are filtered as text first: they can be long."""
+def events(path, *types, body="attrs"):
+    """The log's events of these types that have a `body`. Lines are filtered as text first:
+    they can be long."""
     marks = [f'"{t}"'.encode() for t in types]
     with path.open("rb") as f:
         for line in f:
@@ -86,8 +108,12 @@ def events(path, *types):
                     e = json.loads(line)
                 except ValueError:
                     continue  # the last line can be half written
-                if isinstance(e, dict) and e.get("type") in types and isinstance(e.get("attrs"), dict):
+                if isinstance(e, dict) and e.get("type") in types and isinstance(e.get(body), dict):
                     yield e
+
+
+def host_events(path, *types):
+    return (e for e in events(path, *types, body="data") if isinstance(e.get("timestamp"), str))
 
 
 def text(value):
@@ -100,6 +126,10 @@ def prompt(path):
         if found:
             return text(found)
     return ""
+
+
+def millis(iso):
+    return int(datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp() * 1000)
 
 
 def count(n):
@@ -146,12 +176,56 @@ def target(args, issues):
     return ids.pop() if len(ids) == 1 else None
 
 
-def orchestrated(path, issues, seen):
+def host_chats(path):
+    """An agent host log as {agent id, None for the chat itself: (agent's name, events)}, with
+    the events in the form the extension's logs have."""
+    names, chats, seen = {}, {}, set()
+    for e in host_events(path, "subagent.started", "user.message", "session.usage_record", "tool.execution_start"):
+        d, agent = e["data"], e.get("agentId")
+        if e["type"] == "subagent.started":
+            names[agent] = str(d.get("agentName") or "unknown")
+            continue
+        out = {"ts": millis(e["timestamp"])}
+        if e["type"] == "user.message":
+            out |= {"type": "user_message", "attrs": {"content": text(d.get("content") or "")}}
+        elif e["type"] == "tool.execution_start":
+            out |= {"type": "tool_call", "attrs": {"args": d.get("arguments")}}
+        else:
+            u = d.get("usage") or {}
+            call = (u.get("accounting") or {}).get("usageId") or e.get("id")
+            if call in seen:
+                continue
+            seen.add(call)
+            # inputTokens includes what was read from and written to the cache.
+            fields = {"model": "model", "inputTokens": "inputTokens", "outputTokens": "outputTokens",
+                      "cacheReadTokens": "cachedTokens"}
+            out |= {"type": "llm_request", "attrs": {new: u[old] for old, new in fields.items() if old in u}}
+        chats.setdefault(agent, []).append(out)
+    return {a: (names.get(a, "factory" if a is None else "unknown"), es) for a, es in chats.items()}
+
+
+def asks(chat):
+    """Split a subagent's events by the prompts it was given that name a job folder or a round:
+    [(prompt, llm_request events)]. A subagent can be asked again after it answered."""
+    parts = [["", []]]
+    for e in chat:
+        if e["type"] == "user_message":
+            asked = e["attrs"]["content"]
+            if not parts[-1][0] or FOLDER.search(asked) and ROUND.search(asked):
+                parts.append([asked, []])
+        elif e["type"] == "llm_request":
+            parts[-1][1].append(e)
+    return [p for p in parts if p[1]]
+
+
+def orchestrated(chat, issues, seen=()):
     """Split the factory agent's own calls by the job it was working on. A call belongs to
     the job its tool call names, otherwise to the job before it. {} if this chat never
     ran the factory's scripts."""
     owned, current, factory = [], None, False  # owned: [event, job id]
-    for e in events(path, "llm_request", "tool_call"):
+    for e in chat:
+        if e["type"] == "user_message":
+            continue
         if e["type"] == "llm_request":
             if e.get("spanId") not in seen:
                 owned.append([e, current])
@@ -179,40 +253,66 @@ def orchestrated(path, issues, seen):
 def scan(repo, started, issues):
     """{job id: {log key: run}} for the jobs in `started` ({job id: ISO time}).
     `issues` maps every job id to its issue key, to tell jobs apart."""
-    since = {j: datetime.fromisoformat(t.replace("Z", "+00:00")).timestamp() * 1000 for j, t in started.items()}
+    since = {j: millis(t) for j, t in started.items()}
     if not since:
         return {}
     oldest = min(since.values()) / 1000
     known = [p.name.removesuffix(".agent.md") for p in (repo / ".github/agents").glob("*.agent.md")]
     folder = re.compile(re.escape(f"{repo}/factory/jobs/") + r"([\w-]+)")
     out = {j: {} for j in since}
+
+    def add_ask(key, agent, asked, requests):
+        m = folder.search(asked)
+        # Deleting a job frees its id, so an older log can name an earlier job.
+        if not m or m[1] not in since or not requests or count(requests[0].get("ts")) < since[m[1]]:
+            return
+        n = ROUND.search(asked)
+        run = make_run(agent, int(n[1]) if n else None, requests)
+        if run:
+            out[m[1]][key] = run
+
+    def add_orchestrator(key, agent, chat, seen=()):
+        split = orchestrated(chat, issues, seen)
+        for job_id, requests in split.items():
+            if job_id in since:
+                run = make_run(agent, None, [e for e in requests if count(e.get("ts")) >= since[job_id] - LEAD_MS])
+                if run:
+                    out[job_id][key] = run
+        return bool(split)
+
+    for path in host_logs(repo):
+        if path.stat().st_mtime < oldest:
+            continue
+        for agent_id, (agent, chat) in host_chats(path).items():
+            key = f"{path.parent.name}/{agent_id or 'main'}"
+            parts = asks(chat) if agent_id else []
+            if any(folder.search(asked) for asked, _ in parts):
+                for n, (asked, requests) in enumerate(parts, 1):
+                    add_ask(key if n == 1 else f"{key}/{n}", agent, asked, requests)
+                continue
+            # The chat itself, a factory agent it started, or a step started without its job folder.
+            if not add_orchestrator(key, agent, chat) and agent in known and agent != "factory":
+                asked = " ".join(e["attrs"]["content"] for e in chat if e["type"] == "user_message")
+                named = [j for j, issue in issues.items() if issue and re.search(rf"\b{re.escape(issue)}\b", asked)]
+                if len(named) == 1:
+                    add_ask(key, agent, f"{repo}/factory/jobs/{named[0]}/ {asked}",
+                            [e for e in chat if e["type"] == "llm_request"])
+
     for session, ours in sessions(repo):
         seen = set()
         for path in sorted(session.glob("runSubagent-*.jsonl")):
             if path.stat().st_mtime < oldest:
                 continue
             asked = prompt(path)
-            m = folder.search(asked)
             requests = list(events(path, "llm_request"))
             seen.update(e["spanId"] for e in requests if e.get("spanId"))
-            # Deleting a job frees its id, so an older log can name an earlier job.
-            if not m or m[1] not in since or not requests or count(requests[0].get("ts")) < since[m[1]]:
-                continue
-            n = ROUND.search(asked)
-            run = make_run(agent_name(path, known), int(n[1]) if n else None, requests)
-            if run:
-                out[m[1]][f"{session.name}/{path.stem}"] = run
+            add_ask(f"{session.name}/{path.stem}", agent_name(path, known), asked, requests)
         main = session / "main.jsonl"
         if not main.exists() or main.stat().st_mtime < oldest:
             continue
         if not ours and str(repo).encode() not in main.read_bytes():
             continue
-        for job_id, requests in orchestrated(main, issues, seen).items():
-            if job_id in since:
-                run = make_run("factory", None, [e for e in requests
-                                                 if count(e.get("ts")) >= since[job_id] - LEAD_MS])
-                if run:
-                    out[job_id][f"{session.name}/main"] = run
+        add_orchestrator(f"{session.name}/main", "factory", events(main, "llm_request", "tool_call"), seen)
     return out
 
 

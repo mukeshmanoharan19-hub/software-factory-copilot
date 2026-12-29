@@ -570,10 +570,9 @@ function usageTable(heading, first, groups) {
 function usageView(src) {
   if (!src) {
     return `<div class="usage"><h2>No token counts for this job</h2>
-      <p>VS Code records them only while this setting is on. Turn it on, reload the window, and
-      the next steps of the factory are counted. Steps that ran without it can’t be counted later.</p>
-      <pre><code>"github.copilot.chat.agentDebugLog.fileLogging.enabled": true</code></pre>
-      <p class="note">The setting makes Copilot keep logs of your chats, including their text, on this computer.</p></div>`
+      <p>They are read from Copilot’s logs on this computer whenever the factory moves a job. To read them now, run:</p>
+      <pre><code>factory/bin/job usage</code></pre>
+      <p class="note">If that finds none, the README’s “Token usage” section says where the logs are.</p></div>`
   }
   const { total, runs, updated } = JSON.parse(src)
   const list = Object.values(runs)

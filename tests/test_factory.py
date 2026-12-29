@@ -7,6 +7,7 @@ leaves the machine.
 """
 
 import base64
+import itertools
 import json
 import os
 import re
@@ -18,6 +19,7 @@ import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -150,7 +152,8 @@ class Factory(unittest.TestCase):
                      "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@test",
                      "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@test",
                      "JIRA_EMAIL": "op@test", "JIRA_API_TOKEN": "secret",
-                     "FACTORY_COPILOT_LOGS": str(self.tmp / "debug-logs")}
+                     "FACTORY_COPILOT_LOGS": str(self.tmp / "debug-logs"),
+                     "COPILOT_HOME": str(self.tmp / "copilot")}
         self.jira = FakeJira()
         self.addCleanup(self.jira.server_close)
         self.addCleanup(self.jira.shutdown)
@@ -435,8 +438,18 @@ def tool(command):
             "attrs": {"args": json.dumps({"command": command})}}
 
 
+calls = itertools.count()
+
+
+def host_call(agent_id, input=0, output=0, cached=0):
+    """A model call as Copilot's agent host records it."""
+    return agent_id, "session.usage_record", {"usage": {
+        "model": "gpt-5", "inputTokens": input, "outputTokens": output, "cacheReadTokens": cached,
+        "accounting": {"usageId": f"call-{next(calls)}"}}}
+
+
 class Tokens(Factory):
-    """The tests write the debug logs Copilot Chat would."""
+    """The tests write the logs Copilot would."""
 
     def log(self, name, *events, session="chat-1"):
         path = self.tmp / "debug-logs" / session / f"{name}.jsonl"
@@ -529,6 +542,51 @@ class Tokens(Factory):
         self.build()
         self.assertIn("token usage wasn't updated", self.advance("gate"))
         self.assertEqual(self.job()["stage"], "gate")
+
+    def host_log(self, *events, session="host-1", cwd=None):
+        """A chat's log as Copilot's agent host writes it. `events` are (agent id, type, data[, time])."""
+        path = self.tmp / "copilot/session-state" / session / "events.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        later = datetime.fromtimestamp(time.time() + 1, timezone.utc).isoformat(timespec="milliseconds")
+        lines = [(None, "session.start", {"context": {"cwd": str(cwd or self.repo)}}), *events]
+        path.write_text("".join(json.dumps({
+            "id": str(i), "type": e[1], "data": e[2], "timestamp": (e[3] if len(e) > 3 else later).replace("+00:00", "Z"),
+            **({"agentId": e[0]} if e[0] else {})}) + "\n" for i, e in enumerate(lines)))
+
+    def host_agent(self, agent_id, name, ask, *calls):
+        return [(agent_id, "subagent.started", {"agentName": name}), (agent_id, "user.message", {"content": ask}),
+                *(host_call(agent_id, *c) for c in calls)]
+
+    def test_agent_host_logs(self):
+        self.jira.add(1)
+        self.script("job", "create", "PROJ-1")
+        shutil.copytree(ROOT / ".github/agents", self.repo / ".github/agents")
+        ask = f"Job folder: {self.repo}/factory/jobs/{self.job()['id']}/. Build round "
+        same = host_call("b", 100, 10, 40)
+        self.host_log(
+            host_call(None, 1),  # the chat only hands over to a factory agent
+            *self.host_agent("f", "factory", "Run the software factory", (1000, 1)),
+            ("f", "tool.execution_start", {"arguments": {"command": "factory/bin/job create PROJ-1"}}),
+            *self.host_agent("b", "builder", ask + "1"), same, same,
+            ("b", "user.message", {"content": ask + "2"}), host_call("b", 200, 20),
+            *self.host_agent("a", "approver", "Approve the factory job PROJ-1", (5000, 5)))
+        self.script("job", "usage")
+        self.assertEqual(self.tokens(), (4, 6300, 40, 36))
+        self.assertEqual(sorted((r["agent"], r["round"] or 0) for r in self.usage()["runs"].values()),
+                         [("approver", 0), ("builder", 1), ("builder", 2), ("factory", 0)])
+        self.script("job", "usage")
+        self.assertEqual(self.tokens()[0], 4)
+
+    def test_other_agent_host_chats_do_not_count(self):
+        self.jira.add(1)
+        self.script("job", "create", "PROJ-1")
+        ask = f"Job folder: {self.repo}/factory/jobs/{self.job()['id']}/"
+        self.host_log((None, "user.message", {"content": "What is PROJ-1 about?"}), host_call(None, 5))
+        self.host_log(*self.host_agent("b", "builder", ask, (5,)), session="another-repo", cwd=self.tmp / "other")
+        self.host_log(*self.host_agent("b", "builder", ask), (*host_call("b", 5), "2020-01-01T00:00:00.000Z"),
+                      session="deleted-job-with-this-id")
+        self.script("job", "usage")
+        self.assertIsNone(self.job()["tokens"])
 
     def test_finds_the_logs_of_this_repos_windows(self):
         storage = self.tmp / "config/Code/User/workspaceStorage"

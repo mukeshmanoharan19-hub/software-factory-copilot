@@ -20,7 +20,7 @@ Usage:
   job agents <job> <json>        record the routed agent set (called by factory/bin/route)
   job sync <job>                 refresh reviews and gate from the job's files
   job summary [<job>...]         table of jobs: issue, stage, PR, time, tokens
-  job usage [<job>...]           tokens per agent, round and model, from Copilot's debug logs
+  job usage [<job>...]           tokens per agent, round and model, from Copilot's logs
 
 <job> is a job id (004-dark-mode) or a Jira issue: PROJ-12, or 12 for short.
 """
@@ -747,8 +747,9 @@ def cmd_usage(args):
         print(f"{uncounted} calls reported no token counts and aren't in the numbers")
     missing = [j["id"] for j in jobs if not j.get("tokens")]
     if missing:
-        print(f"no token counts for {', '.join(missing)}. VS Code records them only while "
-              f"`{usage.SETTING}` is on.")
+        print(f"no token counts for {', '.join(missing)}: Copilot's logs on this computer have no "
+              f"calls for them. If ~/.copilot/session-state has no logs of your chats, turn on "
+              f"`{usage.SETTING}` in VS Code.")
 
 
 def main(argv):

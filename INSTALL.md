@@ -191,10 +191,9 @@ Then tell the user, in a few lines:
 - Set the terminal approvals from the reference README's "VS Code" section in
   their User settings, or confirm each command. Don't change their settings for
   them. `job approve` and `job merge` should always ask.
-- To see token usage on the dashboard, turn on
-  `github.copilot.chat.agentDebugLog.fileLogging.enabled` in their User settings
-  and reload the window before the first run. Copilot then also keeps logs of
-  their chats, with their text, on their computer. Leave the choice to them.
+- The dashboard shows token usage from the logs Copilot keeps in
+  `~/.copilot/session-state`; nothing needs turning on. If there are no logs of
+  their chats there, see "Token usage" in the reference README.
 - Run `Developer: Policy Diagnostics` and check that company policy leaves agent
   mode (`ChatAgentMode`) on and doesn't limit customizations to plugins
   (`ChatStrictPluginOnlyCustomization`), which can keep these agents from loading.
