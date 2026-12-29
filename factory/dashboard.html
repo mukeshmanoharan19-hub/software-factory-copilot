@@ -42,6 +42,8 @@
     display: inline-block; width: 7px; height: 7px; border-radius: 50%;
     background: var(--pass); margin-right: 6px; vertical-align: 1px;
   }
+  .tokens { margin-left: auto; font-family: var(--mono); font-size: 12px; color: var(--muted); }
+  .tokens b { color: var(--text); font-weight: 600; }
   .status.error { color: var(--human); }
   .status.error .dot { background: var(--human); }
   .banner {
@@ -105,7 +107,8 @@
   .links { display: flex; gap: 10px; font-family: var(--mono); font-size: 11px; }
   .links a { color: var(--active); text-decoration: none; }
   .links a:hover { text-decoration: underline; }
-  .meta { display: flex; gap: 10px; margin-top: 8px; font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
+  .meta { display: flex; flex-wrap: wrap; gap: 2px 10px; margin-top: 8px; font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
+  .meta span { white-space: nowrap; }
   .meta .risk-high { color: var(--human); } .meta .risk-medium { color: var(--changes); }
   .chip.gate { flex: 0 0 38px; }
   .chip.FAIL { border: 1px solid transparent; color: var(--human); background: color-mix(in srgb, var(--human) 16%, transparent); }
@@ -168,7 +171,6 @@
     font-size: 10px; text-transform: uppercase; letter-spacing: .08em;
     color: var(--faint); margin: 12px 8px 4px;
   }
-  .files .group:first-child { margin-top: 0; }
   .file {
     display: flex; align-items: center; gap: 8px; width: 100%; text-align: left;
     background: none; border: 0; border-radius: 6px; padding: 5px 8px; cursor: pointer;
@@ -225,6 +227,25 @@
   }
   .md .summary ul { margin: 0 0 .6em; }
 
+  /* Token usage */
+  .usage { max-width: 760px; }
+  .usage h2 { margin: 26px 0 8px; font-size: 13px; font-weight: 600; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; }
+  .tile { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; }
+  .tile .k { font-size: 12px; color: var(--muted); }
+  .tile .n { font-size: 22px; font-weight: 600; line-height: 1.35; }
+  .tile .s { font-size: 11px; color: var(--muted); }
+  .scroll { overflow-x: auto; }
+  .usage table { display: table; width: 100%; border-collapse: collapse; font-size: 12px; }
+  .usage th { font-weight: 500; color: var(--muted); }
+  .usage th, .usage td { padding: 7px 0 7px 14px; text-align: right; border: 0; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  .usage th:first-child, .usage td:first-child { text-align: left; padding-left: 0; }
+  .usage td { font-variant-numeric: tabular-nums; }
+  .usage .bar { width: 26%; min-width: 90px; }
+  .usage .bar i { display: block; height: 8px; min-width: 2px; border-radius: 0 4px 4px 0; background: var(--active); }
+  .usage .rnd { color: var(--muted); }
+  .usage .note { margin-top: 14px; font-size: 12px; color: var(--muted); }
+
   footer {
     padding: 0 32px 32px; font-family: var(--mono); font-size: 11px; color: var(--faint);
     display: flex; gap: 20px; flex-wrap: wrap;
@@ -235,6 +256,7 @@
     .col-head::after { display: none; }
   }
   @media (max-width: 640px) {
+    .tiles { grid-template-columns: 1fr 1fr; }
     header { padding: 20px 16px 4px; }
     .banner { margin: 12px 16px 0; }
     .board { grid-template-columns: 1fr; padding: 16px 16px 32px; }
@@ -255,6 +277,7 @@
 <body>
 <header>
   <h1>Software factory</h1>
+  <div class="tokens" id="tokens"></div>
   <div class="status" id="status">connecting…</div>
 </header>
 <div id="banner"></div>
@@ -378,6 +401,10 @@ function links(job) {
   return out.join('')
 }
 
+const compact = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 })
+const exact = (n) => n.toLocaleString('en')
+const tokenSum = (t) => t.input + t.output // input already includes cached
+
 function card(job, rounds) {
   const live = LIVE.has(job.stage)
   const human = job.stage === 'needs-human'
@@ -390,6 +417,7 @@ function card(job, rounds) {
   const meta = [
     risk ? `<span class="risk-${esc(risk)}">${esc(risk)}</span>` : '',
     `<span>${elapsed(job)}</span>`,
+    job.tokens ? `<span title="${exact(tokenSum(job.tokens))} tokens">${compact.format(tokenSum(job.tokens))} tokens</span>` : '',
   ].join('')
   return `
     <article class="card ${live ? 'live' : ''} ${human ? 'human' : ''} ${done ? 'done' : ''} ${job.stage}"
@@ -433,6 +461,10 @@ async function render() {
   }
   const running = jobs.filter((j) => LIVE.has(j.stage)).length
   $('totals').textContent = `${running} running`
+  const counted = jobs.filter((j) => j.tokens)
+  const all = counted.reduce((n, j) => n + tokenSum(j.tokens), 0)
+  $('tokens').innerHTML = counted.length
+    ? `<b title="${exact(all)}">${compact.format(all)}</b> tokens · ${counted.length} of ${jobs.length} jobs counted` : ''
 }
 
 async function poll() {
@@ -502,19 +534,84 @@ function tone(first) {
 
 const firstLines = new Map()
 
+// ---- Token usage: jobs/<id>/usage.json, written by factory/bin/job --------
+
+const USAGE = '#usage' // the drawer entry that isn't a file
+
+function addUp(into, m) {
+  for (const k of ['calls', 'input', 'cached', 'output']) into[k] = (into[k] || 0) + m[k]
+  return into
+}
+
+function groupRuns(runs, keysOf) {
+  const groups = new Map()
+  for (const run of runs) {
+    for (const [model, m] of Object.entries(run.models)) {
+      const { key, label } = keysOf(run, model)
+      if (!groups.has(key)) groups.set(key, { label, sum: {} })
+      addUp(groups.get(key).sum, m)
+    }
+  }
+  return [...groups.values()]
+}
+
+function usageTable(heading, first, groups) {
+  const max = Math.max(1, ...groups.map((g) => tokenSum(g.sum)))
+  const rows = groups.map(({ label, sum }) => `<tr>
+      <td>${label}</td>
+      <td class="bar" title="${exact(tokenSum(sum))} tokens"><i style="width:${(tokenSum(sum) / max) * 100}%"></i></td>
+      <td>${exact(tokenSum(sum))}</td><td>${exact(sum.input)}</td><td>${exact(sum.cached)}</td>
+      <td>${exact(sum.output)}</td><td>${exact(sum.calls)}</td></tr>`).join('')
+  return `<h2>${heading}</h2><div class="scroll"><table>
+    <thead><tr><th>${first}</th><th class="bar"></th><th>Total</th><th>Input</th><th>Cached</th><th>Output</th><th>Calls</th></tr></thead>
+    <tbody>${rows}</tbody></table></div>`
+}
+
+function usageView(src) {
+  if (!src) {
+    return `<div class="usage"><h2>No token counts for this job</h2>
+      <p>VS Code records them only while this setting is on. Turn it on, reload the window, and
+      the next steps of the factory are counted. Steps that ran without it can’t be counted later.</p>
+      <pre><code>"github.copilot.chat.agentDebugLog.fileLogging.enabled": true</code></pre>
+      <p class="note">The setting makes Copilot keep logs of your chats, including their text, on this computer.</p></div>`
+  }
+  const { total, runs, updated } = JSON.parse(src)
+  const list = Object.values(runs)
+  const tile = (k, n, s = '') => `<div class="tile"><div class="k">${k}</div>
+    <div class="n" title="${exact(n)}">${compact.format(n)}</div><div class="s">${s}</div></div>`
+  const share = total.input ? Math.round((total.cached / total.input) * 100) : 0
+  return `<div class="usage"><div class="tiles">
+      ${tile('Total tokens', tokenSum(total), 'input + output')}
+      ${tile('Input', total.input, `${share}% from cache`)}
+      ${tile('Output', total.output)}
+      ${tile('Model calls', total.calls)}
+    </div>
+    ${usageTable('By agent and round', 'Agent', groupRuns(list, (r) => ({
+      key: `${r.agent}/${r.round}`,
+      label: esc(r.agent) + (r.round ? ` <span class="rnd">round ${esc(r.round)}</span>` : ''),
+    })))}
+    ${usageTable('By model', 'Model', groupRuns(list, (r, model) => ({ key: model, label: esc(model) })))}
+    <p class="note">Input includes cached tokens. “factory” is the agent that runs the pipeline.
+      Last change ${esc(new Date(updated).toLocaleString())}.${total.uncounted
+        ? ` ${exact(total.uncounted)} calls reported no counts and aren’t in the token numbers.` : ''}</p></div>`
+}
+
 async function refreshDrawer() {
   const job = jobs.find((j) => j.id === openJobId)
   if (!job) return
-  $('d-num').textContent = `${job.id} · ${job.stage}${job.round ? ` · round ${job.round}` : ''} · ${elapsed(job)}`
+  $('d-num').textContent = `${job.id} · ${job.stage}${job.round ? ` · round ${job.round}` : ''} · ${elapsed(job)}${job.tokens ? ` · ${compact.format(tokenSum(job.tokens))} tokens` : ''}`
   $('d-title').textContent = job.title
   $('d-links').innerHTML = links(job)
 
   const base = `jobs/${job.id}/`
   const files = sortFiles(await listFiles(base))
-  if (!openPath || !files.includes(openPath)) openPath = files[0] || null
+  const showUsage = openPath === USAGE
+  if (!showUsage && !files.includes(openPath)) openPath = files[0] || null
 
   let text = null
-  if (openPath) {
+  if (showUsage) {
+    text = job.tokens ? await fetchText(base + 'usage.json') : ''
+  } else if (openPath) {
     text = await fetchText(base + openPath)
     firstLines.set(base + openPath, text.split('\n')[0].trim())
   }
@@ -523,7 +620,9 @@ async function refreshDrawer() {
   }))
 
   let group = null
-  $('d-files').innerHTML = files.map((f) => {
+  const usageEntry = `<button class="file ${showUsage ? 'on' : ''}" data-file="${USAGE}">
+    <span class="v"></span>Token usage</button>`
+  $('d-files').innerHTML = usageEntry + (files.map((f) => {
     const g = f.includes('/') ? f.split('/')[0].replace('round-', 'Round ') : 'Job'
     const head = g !== group ? `<div class="group">${esc(g)}</div>` : ''
     group = g
@@ -534,11 +633,11 @@ async function refreshDrawer() {
     const t = tone(firstLines.get(base + f) || '')
     return `${head}<button class="file ${f === openPath ? 'on' : ''}" data-file="${esc(f)}">
       <span class="v ${t || ''}"></span>${name}</button>`
-  }).join('') || '<div class="empty">No files yet.</div>'
+  }).join('') || '<div class="empty">No files yet.</div>')
 
   if (text !== openText) {
     openText = text
-    $('d-doc').innerHTML = text === null ? '<p class="note">Intake hasn’t written anything yet.</p>' : markdown(text)
+    $('d-doc').innerHTML = showUsage ? usageView(text) : text === null ? '<p class="note">Intake hasn’t written anything yet.</p>' : markdown(text)
   }
 }
 

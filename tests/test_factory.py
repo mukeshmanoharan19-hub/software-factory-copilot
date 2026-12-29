@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -24,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / "factory" / "bin"))
 import jira
+import usage
 
 
 class FakeJira(ThreadingHTTPServer):
@@ -147,7 +149,8 @@ class Factory(unittest.TestCase):
         self.env |= {"PATH": f"{ROOT / 'tests/fakes'}:{os.environ['PATH']}", "FAKE_GH_STATE": str(self.gh_state),
                      "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@test",
                      "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@test",
-                     "JIRA_EMAIL": "op@test", "JIRA_API_TOKEN": "secret"}
+                     "JIRA_EMAIL": "op@test", "JIRA_API_TOKEN": "secret",
+                     "FACTORY_COPILOT_LOGS": str(self.tmp / "debug-logs")}
         self.jira = FakeJira()
         self.addCleanup(self.jira.server_close)
         self.addCleanup(self.jira.shutdown)
@@ -421,6 +424,125 @@ class JiraIssues(Factory):
             self.assertNotIn("secret", out)
 
 
+def call(input=0, output=0, cached=0, model="gpt-5", ts=None, **event):
+    """A model call as Copilot Chat's debug log records it."""
+    attrs = {"model": model, "inputTokens": input, "outputTokens": output, "cachedTokens": cached}
+    return {"ts": ts or int(time.time() * 1000) + 1000, "type": "llm_request", "status": "ok", "attrs": attrs, **event}
+
+
+def tool(command):
+    return {"ts": int(time.time() * 1000) + 1000, "type": "tool_call", "name": "run_in_terminal",
+            "attrs": {"args": json.dumps({"command": command})}}
+
+
+class Tokens(Factory):
+    """The tests write the debug logs Copilot Chat would."""
+
+    def log(self, name, *events, session="chat-1"):
+        path = self.tmp / "debug-logs" / session / f"{name}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(e) + "\n" for e in events))
+        return path
+
+    def subagent(self, agent, *calls, ask="", job=None, child="11111111-2222-3333-4444-555555555555", **kwargs):
+        header = f"Job: {job or self.job()['id']}. Job folder: {self.repo}/factory/jobs/{job or self.job()['id']}/. {ask}"
+        return self.log(f"runSubagent-{agent}-{child}",
+                        {"ts": 1, "type": "user_message", "attrs": {"content": header}}, *calls, **kwargs)
+
+    def usage(self, n=1):
+        return json.loads((self.jobs / self.job(n)["id"] / "usage.json").read_text())
+
+    def tokens(self, n=1):
+        t = self.job(n)["tokens"]
+        return t and (t["calls"], t["input"], t["cached"], t["output"])
+
+    def test_counts_by_agent_and_round(self):
+        self.jira.add(1)
+        self.script("job", "create", "PROJ-1")
+        self.assertIsNone(self.job()["tokens"])
+        self.subagent("spec-writer", call(100, 10, 40), call(200, 20, model="claude"))
+        self.subagent("reviewer-code", call(50, 5), ask="Review round 2.")
+        self.script("job", "sync", "PROJ-1")
+        self.assertEqual(self.tokens(), (3, 350, 40, 35))
+        runs = {r["agent"]: r for r in self.usage()["runs"].values()}
+        self.assertEqual({a: r["round"] for a, r in runs.items()}, {"spec-writer": None, "reviewer-code": 2})
+        self.assertEqual(set(runs["spec-writer"]["models"]), {"gpt-5", "claude"})
+        self.assertIn("385", self.script("job", "summary"))
+        out = self.script("job", "usage", "1")
+        self.assertRegex(out, r"reviewer-code +2 +gpt-5 +1 +50 +0 +5 +55")
+        self.assertRegex(out, r"total +3 +350 +40 +35 +385")
+
+    def test_the_orchestrators_calls_go_to_the_job_it_works_on(self):
+        self.configure(concurrency=2)
+        self.jira.add(1), self.jira.add(2)
+        self.script("job", "create", "PROJ-1")
+        self.script("job", "create", "PROJ-2")
+        two = self.job(2)["id"]
+        self.log("main", {"ts": 1, "type": "user_message", "attrs": {"content": str(self.repo)}},
+                 call(1), tool("factory/bin/job queue"), call(10), tool("factory/bin/job create PROJ-1"), call(100),
+                 call(1000), tool(f"cd {self.repo} && factory/bin/job advance {two} spec"), call(10000),
+                 tool('factory/bin/job feedback "2" <<EOF\nlike PROJ-1\nEOF'))
+        self.script("job", "usage")
+        self.assertEqual((self.tokens(1)[1], self.tokens(2)[1]), (111, 11000))
+
+    def test_other_chats_do_not_count(self):
+        self.jira.add(1)
+        self.script("job", "create", "PROJ-1")
+        job = self.job()["id"]
+        self.log("main", call(5), {"type": "tool_call", "attrs": {"args": f"{self.repo}/factory/jobs/{job}/spec.md"}})
+        self.log("main", call(5), tool(f"factory/bin/job sync {job}"), session="another-repo")
+        self.log("runSubagent-builder-1", {"type": "user_message", "attrs": {
+            "content": f"Job folder: /another/repo/factory/jobs/{job}/"}}, call(5), session="another-repo")
+        self.subagent("builder", call(5, ts=1000), session="deleted-job-with-this-id")
+        self.assertIn(usage.SETTING, self.script("job", "usage", "1"))
+        self.assertIsNone(self.job()["tokens"])
+
+    def test_counts_survive_trimmed_and_deleted_logs(self):
+        self.jira.add(1)
+        self.script("job", "create", "PROJ-1")
+        path = self.subagent("intake", call(100), call(200))
+        self.script("job", "usage")
+        self.subagent("intake", call(200))
+        self.script("job", "usage")
+        self.assertEqual(self.tokens()[:2], (2, 300))
+        path.unlink()
+        self.script("job", "sync", "1")
+        self.assertEqual(self.tokens()[:2], (2, 300))
+        self.subagent("intake", call(100), call(200), call(300))
+        self.script("job", "sync", "1")
+        self.assertEqual(self.tokens()[:2], (3, 600))
+
+    def test_calls_without_counts_and_bad_lines(self):
+        self.jira.add(1)
+        self.script("job", "create", "PROJ-1")
+        bare = {"attrs": {"model": "gpt-5"}}
+        path = self.subagent("intake", call(100), call(**bare), call(**bare, status="error"))
+        with path.open("a") as f:
+            f.write('{"type":"llm_request","attrs":{"inputTok')
+        self.assertIn("1 calls reported no token counts", self.script("job", "usage"))
+        self.assertEqual(self.tokens()[:2], (2, 100))
+
+    def test_a_failure_to_count_does_not_stop_a_job(self):
+        self.jira.add(1)
+        self.to_build()
+        self.write("usage.json", "not json")
+        self.build()
+        self.assertIn("token usage wasn't updated", self.advance("gate"))
+        self.assertEqual(self.job()["stage"], "gate")
+
+    def test_finds_the_logs_of_this_repos_windows(self):
+        storage = self.tmp / "config/Code/User/workspaceStorage"
+        for name, folder in (("a", self.repo), ("b", self.tmp / "other"), ("c", self.repo / "sub dir")):
+            (storage / name / "GitHub.copilot-chat/debug-logs/chat").mkdir(parents=True)
+            (storage / name / "workspace.json").write_text(json.dumps({"folder": folder.as_uri()}))
+        old = dict(os.environ)
+        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(old)))
+        os.environ.pop("FACTORY_COPILOT_LOGS", None)
+        os.environ.update(HOME=str(self.tmp), XDG_CONFIG_HOME=str(self.tmp / "config"))
+        found = [s.relative_to(storage).parts[0] for s, ours in usage.sessions(self.repo) if ours]
+        self.assertEqual(found, ["a", "c"])
+
+
 class Agents(unittest.TestCase):
     """The agent files VS Code loads from .github/agents."""
 
@@ -443,6 +565,137 @@ class Agents(unittest.TestCase):
 
     def test_intake_has_no_terminal(self):
         self.assertNotIn("execute", self.agents["intake"][0]["tools"])
+
+
+class Update(unittest.TestCase):
+    """factory/bin/update in a project installed from a local stand-in for the source repository."""
+
+    AGENT = ".github/agents/intake.agent.md"
+
+    def setUp(self):
+        self.tmp = Path(os.path.realpath(tempfile.mkdtemp()))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        self.env |= {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@test",
+                     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@test"}
+        self.up, self.repo = self.tmp / "up", self.tmp / "repo"
+        for d in (self.up, self.repo):
+            shutil.copytree(ROOT / "factory", d / "factory", ignore=shutil.ignore_patterns("jobs", "__pycache__"))
+            shutil.copytree(ROOT / ".github", d / ".github")
+            shutil.copy(ROOT / ".env.example", d)
+            (d / self.AGENT).write_text("one\ntwo\nthree\nfour\nfive\n")
+            self.git(d, "init", "-q", "-b", "main")
+        (self.up / "README.md").write_text("not installed\n")
+        self.first = self.commit(self.up)
+        (self.repo / "factory/checks.sh").write_text("true\n")
+        self.set_config(self.repo, lambda c: c["jira"].update(url="https://acme.atlassian.net", project_key="AC"))
+        self.record(commit=self.first)
+
+    def git(self, cwd, *args):
+        return subprocess.run(["git", *args], cwd=cwd, env=self.env, check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, cwd):
+        self.git(cwd, "add", "-A")
+        self.git(cwd, "commit", "-qm", "change")
+        return self.git(cwd, "rev-parse", "HEAD")
+
+    def record(self, **extra):
+        (self.repo / "factory/upstream.json").write_text(json.dumps({"repo": str(self.up), "branch": "main", **extra}))
+        self.commit(self.repo)
+
+    def set_config(self, root, change):
+        config = json.loads((root / "factory/config.json").read_text())
+        change(config)
+        (root / "factory/config.json").write_text(json.dumps(config, indent=2) + "\n")
+
+    def edit(self, root, old, new, path=AGENT):
+        f = root / path
+        self.assertIn(old, f.read_text())
+        f.write_text(f.read_text().replace(old, new, 1))
+
+    def update(self, *args, code=0):
+        res = subprocess.run(["factory/bin/update", *args], cwd=self.repo, env=self.env, capture_output=True, text=True)
+        self.assertEqual(res.returncode, code, res.stdout + res.stderr)
+        return res.stdout + res.stderr
+
+    def test_merges_upstream_and_keeps_the_projects_changes(self):
+        self.edit(self.repo, "five", "our five")
+        self.commit(self.repo)
+        self.edit(self.up, "one", "new one")
+        (self.up / "factory/bin/extra").write_text("#!/bin/sh\n")
+        (self.up / "factory/bin/extra").chmod(0o755)
+        (self.up / "factory/bin/route").unlink()
+        (self.up / "factory/checks.sh").write_text("false\n")
+        (self.up / ".env.example").write_text("JIRA_EMAIL=\nJIRA_API_TOKEN=\nNEW_KEY=\n")
+        self.edit(self.up, '"""Pull', '"""Now pull', "factory/bin/update")  # it can replace itself
+        self.set_config(self.up, lambda c: (c.update(max_rounds=5), c["jira"].update(url="x", extra=1)))
+        head = self.commit(self.up)
+        before = self.git(self.repo, "rev-parse", "HEAD")
+
+        said = self.update()
+        self.assertEqual((self.repo / self.AGENT).read_text(), "new one\ntwo\nthree\nfour\nour five\n")
+        self.assertTrue(os.access(self.repo / "factory/bin/extra", os.X_OK))
+        self.assertTrue(os.access(self.repo / "factory/bin/update", os.X_OK))
+        self.assertIn("Now pull", (self.repo / "factory/bin/update").read_text())
+        self.assertFalse((self.repo / "factory/bin/route").exists())
+        self.assertFalse((self.repo / "README.md").exists())
+        self.assertEqual((self.repo / "factory/checks.sh").read_text(), "true\n")
+        self.assertIn("NEW_KEY=", (self.repo / ".env.example").read_text())
+        config = json.loads((self.repo / "factory/config.json").read_text())
+        self.assertEqual((config["max_rounds"], config["jira"]["url"], config["jira"]["project_key"], config["jira"]["extra"]),
+                         (5, "https://acme.atlassian.net", "AC", 1))
+        self.assertIn("kept your `jira.url`", said)
+        self.assertEqual(json.loads((self.repo / "factory/upstream.json").read_text())["commit"], head)
+        self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), before)  # nothing committed
+        self.assertIn("Already up to date", self.update())
+
+    def test_a_conflict_changes_nothing_until_the_user_chooses(self):
+        self.edit(self.repo, "two", "our two")
+        self.commit(self.repo)
+        self.edit(self.up, "two", "their two")
+        self.edit(self.up, "five", "new five")
+        self.edit(self.up, "#", "##", "factory/bin/route")
+        self.commit(self.up)
+        said = self.update(code=2)
+        self.assertIn("our two", said)
+        self.assertIn("their two", said)
+        self.assertEqual(self.git(self.repo, "status", "--porcelain"), "")
+        self.update("--mine", self.AGENT)
+        self.assertEqual((self.repo / self.AGENT).read_text(), "one\nour two\nthree\nfour\nnew five\n")
+        self.git(self.repo, "reset", "-q", "--hard")
+        self.update("--theirs", self.AGENT)
+        self.assertEqual((self.repo / self.AGENT).read_text(), "one\ntheir two\nthree\nfour\nnew five\n")
+
+    def test_an_install_without_a_record_finds_its_version(self):
+        self.edit(self.up, "one", "new one")
+        self.commit(self.up)
+        self.edit(self.repo, "five", "our five")
+        self.record()
+        self.assertIn(self.first[:7], self.update())
+        self.assertEqual((self.repo / self.AGENT).read_text(), "new one\ntwo\nthree\nfour\nour five\n")
+
+    def test_refuses_uncommitted_changes_and_running_jobs(self):
+        self.edit(self.up, "one", "new one")
+        self.commit(self.up)
+        self.edit(self.repo, "five", "our five")
+        self.assertIn("uncommitted changes", self.update(code=1))
+        self.commit(self.repo)
+        job = self.repo / "factory/jobs/001-x/job.json"
+        job.parent.mkdir(parents=True)
+        job.write_text(json.dumps({"id": "001-x", "stage": "build"}))
+        self.assertIn("a job is running", self.update(code=1))
+        job.write_text(json.dumps({"id": "001-x", "stage": "needs-human"}))
+        self.update()
+
+    def test_refuses_in_the_source_repository(self):
+        self.git(self.repo, "remote", "add", "origin", str(self.up))
+        self.assertIn("own repository", self.update(code=1))
+
+    def test_the_installer_copies_every_file_updates_manage(self):
+        listed = (ROOT / "INSTALL.md").read_text().split("```")[1].split()
+        files = [p.relative_to(ROOT).as_posix() for d in ("factory", ".github") for p in (ROOT / d).rglob("*") if p.is_file()]
+        self.assertEqual(sorted(listed), sorted([".env.example", *(
+            f for f in files if "__pycache__" not in f and not f.startswith("factory/jobs/"))]))
 
 
 class Wiki(unittest.TestCase):

@@ -1,7 +1,7 @@
 ---
 name: factory
 description: Runs the software factory on Jira issues. Takes issues labeled factory through intake, spec, build, checks and review to a pull request that a person approves.
-argument-hint: "run, run PROJ-12, approve PROJ-12, or anything else"
+argument-hint: "run, run PROJ-12, approve PROJ-12, update-skill, or anything else"
 tools: [read, search, execute, agent, todo]
 ---
 
@@ -18,6 +18,7 @@ tell the user; never work around it.
 run               work through the queue: every open `factory` issue, one by one; also resumes
 run PROJ-12       run one issue now
 approve PROJ-12   approve that issue's PR and merge it
+update-skill      pull the latest factory into this project
 <anything else>   talk to the factory: ask about jobs, give feedback, file a feature
 ```
 
@@ -52,7 +53,9 @@ user's: you and the subagents never change it except through the scripts.
 <repo>/factory/bin/job                         the only writer of job.json
 <repo>/factory/bin/gate                        runs checks.sh in a worktree → round-N/checks.md
 <repo>/factory/bin/route                       risk + surfaces → the job's reviewers
+<repo>/factory/bin/update                      merges the latest factory into this project
 <repo>/factory/jobs/<job-id>/job.json          the job's state; the dashboard reads it
+<repo>/factory/jobs/<job-id>/usage.json        tokens per agent and round; `job` writes it
 <repo>/factory/jobs/<job-id>/issue.md          the issue, quoted as data
 <repo>/factory/jobs/<job-id>/intake.md         intake's decision, scope, risk, surfaces
 <repo>/factory/jobs/<job-id>/spec.md
@@ -187,6 +190,11 @@ Run one issue with the same steps. If `factory/bin/job queue` shows a job for
 it, resume that job; otherwise `factory/bin/job create <KEY>`. Finish with the
 summary line for that job.
 
+## update-skill
+
+Read `.github/skills/factory/SKILL.md` and follow its **update-skill** section.
+Only when the user asks for it in this chat; never as part of a run.
+
 ## Anything else
 
 Any other message is the user talking to the factory. Work out what they want
@@ -194,7 +202,8 @@ and act on it. Every change of state still goes through the scripts. When it
 isn't clear which job they mean, or whether it's feedback or a new feature, ask.
 
 - **A question** (status, why a job escalated, what a reviewer said): answer from
-  `factory/bin/job summary`, `job.json` and the job's files. Here you may read a
+  `factory/bin/job summary`, `job.json` and the job's files. For tokens, run
+  `factory/bin/job usage <KEY>`, and never estimate them. Here you may read a
   file in full when the answer is in it.
 - **What needs them**: run `factory/bin/job queue`. For each `wait` line, say
   what the job is waiting for: the question in `decision.md` for `needs-human`,

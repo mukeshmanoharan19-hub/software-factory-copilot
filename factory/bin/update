@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+"""Pull the latest Software Factory Copilot into this project.
+
+Usage:
+  update [--mine <path>]... [--theirs <path>]...
+
+Three-way merges the factory's files: what the project installed, what the
+project has now, and the latest upstream. Your changes stay, and upstream's are
+added. If both changed the same lines, nothing is written and the conflicts are
+printed; run again with, for each file, --mine (keep your lines there) or
+--theirs (take upstream's). Changes elsewhere in the file merge either way.
+
+factory/checks.sh is yours and is never changed. In factory/config.json your
+values win and new settings are added. Changes are left uncommitted.
+
+factory/upstream.json records the source and the installed commit. Without it,
+the closest upstream commit is taken as the one installed.
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from collections import Counter
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+RECORD = "factory/upstream.json"
+CHECKS, CONFIG, ENV = "factory/checks.sh", "factory/config.json", ".env.example"
+SOURCE = {"repo": "https://github.com/mukeshmanoharan19-hub/software-factory-copilot", "branch": "main"}
+PARKED = {"needs-info", "needs-human", "merged", "rejected"}  # a job in any other stage is mid-run
+MISSING = object()
+
+
+def die(msg):
+    print(f"update: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def git(*args, cwd=REPO, check=True):
+    res = subprocess.run(["git", *args], cwd=cwd, capture_output=True,
+                         env=os.environ | {"GIT_TERMINAL_PROMPT": "0"})  # fail rather than wait for a password
+    if check and res.returncode != 0:
+        die(f"`git {' '.join(args)}` failed: {res.stderr.decode(errors='replace').strip()}")
+    return res
+
+
+def out(*args, cwd=REPO):
+    return git(*args, cwd=cwd).stdout.decode(errors="replace").strip()
+
+
+def managed(path):
+    """Whether a file in the source repository gets installed in projects."""
+    if path.startswith("factory/"):
+        return path != RECORD and not path.startswith("factory/jobs/")
+    return (path == ENV or path.startswith(".github/skills/factory/")
+            or re.fullmatch(r"\.github/agents/[^/]+\.agent\.md", path) is not None)
+
+
+def tree(src, commit):
+    """{path: (mode, blob)} of the installable files at an upstream commit."""
+    files = {}
+    for entry in git("ls-tree", "-rz", commit, cwd=src).stdout.decode().split("\0"):
+        if entry:
+            meta, path = entry.split("\t", 1)
+            mode, _, blob = meta.split()
+            if mode in ("100644", "100755") and managed(path):
+                files[path] = (mode, blob)
+    return files
+
+
+_blobs = {}
+
+
+def blob(src, files, path):
+    if path not in files:
+        return None
+    sha = files[path][1]
+    if sha not in _blobs:
+        _blobs[sha] = git("cat-file", "blob", sha, cwd=src).stdout
+    return _blobs[sha]
+
+
+def local(path):
+    f = REPO / path
+    return f.read_bytes() if f.is_file() else None
+
+
+def closest(src, head):
+    """The upstream commit whose files differ least from the project's; the newest if tied."""
+    best = None
+    scores = {}
+    for commit in out("rev-list", head, cwd=src).split():
+        files = tree(src, commit)
+        if "factory/bin/job" not in files or ".github/agents/factory.agent.md" not in files:
+            continue
+        score = 0
+        for path in files:
+            if path in (CHECKS, CONFIG, ENV):
+                continue
+            key = (path, files[path][1])
+            if key not in scores:
+                a, b = (Counter((t or b"").splitlines()) for t in (local(path), blob(src, files, path)))
+                scores[key] = ((a - b) + (b - a)).total()
+            score += scores[key]
+        if best is None or score < best[0]:
+            best = (score, commit)
+    if best is None:
+        die("the source repository has no factory to update from")
+    return best[1]
+
+
+def merge_text(mine, base, theirs, side=None):
+    """(merged bytes, whether conflict markers are left in it)"""
+    with tempfile.TemporaryDirectory() as tmp:
+        names = []
+        for name, text in (("mine", mine), ("base", base), ("theirs", theirs)):
+            (Path(tmp) / name).write_bytes(text)
+            names.append(name)
+        flags = [{"mine": "--ours", "theirs": "--theirs"}[side]] if side else []
+        res = git("merge-file", "-p", *flags, "-L", "yours", "-L", "installed", "-L", "upstream", *names,
+                  cwd=tmp, check=False)
+        if res.returncode < 0 or res.returncode > 127:
+            die(f"git merge-file failed: {res.stderr.decode(errors='replace').strip()}")
+        return res.stdout, res.returncode > 0
+
+
+def merge_values(mine, base, theirs, where, notes):
+    """Merge parsed config: the project's value wins where both sides changed it."""
+    if isinstance(mine, dict) and isinstance(theirs, dict):
+        base = base if isinstance(base, dict) else {}
+        merged = {}
+        for key in [*mine, *(k for k in theirs if k not in mine)]:
+            value = merge_values(mine.get(key, MISSING), base.get(key, MISSING), theirs.get(key, MISSING),
+                                 [*where, key], notes)
+            if value is not MISSING:
+                merged[key] = value
+        return merged
+    if mine == base or mine == theirs:
+        return theirs
+    if theirs != base:
+        notes.append(f"{CONFIG}: kept your `{'.'.join(where)}`; upstream's is now "
+                     + ("removed" if theirs is MISSING else json.dumps(theirs)))
+    return mine
+
+
+def merge_config(mine, base, theirs, notes):
+    try:
+        data = json.loads(mine)
+    except ValueError as e:
+        die(f"{CONFIG} isn't valid JSON: {e}")
+    merged = merge_values(data, json.loads(base or b"{}"), json.loads(theirs), [], notes)
+    if merged == data:
+        return mine
+    # Use the text merge when it says the same thing, to keep the file's formatting.
+    text, conflict = merge_text(mine, base or b"", theirs)
+    try:
+        if not conflict and json.loads(text) == merged:
+            return text
+    except ValueError:
+        pass
+    return (json.dumps(merged, indent=2, ensure_ascii=False) + "\n").encode()
+
+
+def merge_env(mine, theirs):
+    """Add the keys the project's .env.example lacks."""
+    key = lambda line: line.split(b"=", 1)[0].strip()
+    have = {key(line) for line in mine.splitlines()}
+    new = [line for line in theirs.splitlines() if b"=" in line and key(line) not in have]
+    if not new:
+        return mine
+    return mine + (b"\n" if mine and not mine.endswith(b"\n") else b"") + b"\n".join(new) + b"\n"
+
+
+def plan(src, old, new, sides):
+    """({path: new content, or None to delete}, {path: text with conflict markers}, notes)"""
+    writes, conflicts, notes = {}, {}, []
+    for path in sorted({*old, *new}):
+        base, theirs, mine = blob(src, old, path), blob(src, new, path), local(path)
+        if path == CHECKS and mine is not None:
+            if base != theirs:
+                notes.append(f"{path}: upstream's placeholder changed; yours was left alone")
+        elif theirs == base or mine == theirs:
+            continue
+        elif theirs is None:
+            if mine == base:
+                writes[path] = None
+            elif mine is not None:
+                notes.append(f"{path}: removed upstream; kept because you changed it")
+        elif mine is None:
+            if base is None:
+                writes[path] = theirs
+            else:
+                notes.append(f"{path}: changed upstream; not restored because you deleted it")
+        elif path == CONFIG:
+            writes[path] = merge_config(mine, base, theirs, notes)
+        elif path == ENV:
+            writes[path] = merge_env(mine, theirs)
+        elif mine == base:
+            writes[path] = theirs
+        else:
+            text, conflict = merge_text(mine, base or b"", theirs, sides.get(path))
+            if conflict:
+                conflicts[path] = text.decode(errors="replace")
+            else:
+                writes[path] = text
+    return {p: t for p, t in writes.items() if t is None or t != local(p)}, conflicts, notes
+
+
+def write(path, content, executable=False):
+    target = REPO / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.write_bytes(content)
+    tmp.chmod(0o755 if executable else 0o644)
+    tmp.replace(target)  # atomic: this script may be the file being replaced
+
+
+def running_jobs():
+    for f in sorted((REPO / "factory/jobs").glob("*/job.json")):
+        job = json.loads(f.read_text())
+        if job["stage"] not in PARKED:
+            yield f"{job['id']} ({job['stage']})"
+
+
+def hunks(text):
+    """The conflicting parts of a file, with their markers."""
+    return "\n".join(re.findall(r"^<{7} yours$.*?^>{7} upstream$", text, re.M | re.S))
+
+
+def slug(url):
+    return "/".join(re.split(r"[/:]", url.strip().rstrip("/").removesuffix(".git"))[-2:]).lower()
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="update", description="Pull the latest factory into this project.")
+    parser.add_argument("--mine", action="append", default=[], metavar="PATH", help="keep your lines where PATH conflicts")
+    parser.add_argument("--theirs", action="append", default=[], metavar="PATH", help="take upstream's lines there")
+    args = parser.parse_args()
+    if both := set(args.mine) & set(args.theirs):
+        die(f"both --mine and --theirs given for {', '.join(sorted(both))}")
+    sides = dict.fromkeys(args.mine, "mine") | dict.fromkeys(args.theirs, "theirs")
+
+    record = SOURCE | json.loads(local(RECORD) or b"{}")
+    origin = git("remote", "get-url", "origin", check=False).stdout.decode()
+    if slug(origin) == slug(record["repo"]):
+        die("this is the factory's own repository; use `git pull` here")
+    if running := list(running_jobs()):
+        die(f"a job is running: {', '.join(running)}. Finish it first, then update")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        src = Path(tmp) / "src"
+        git("clone", "--quiet", "--bare", "--single-branch",
+            f"--branch={record['branch']}", "--", record["repo"], str(src))
+        head = out("rev-parse", "HEAD", cwd=src)
+        installed = record.get("commit")
+        if not installed or git("cat-file", "-e", f"{installed}^{{commit}}", cwd=src, check=False).returncode:
+            installed = closest(src, head)
+            print(f"No usable installed version in {RECORD}; the closest upstream commit is {installed[:7]}.")
+        new = tree(src, head)
+        writes, conflicts, notes = plan(src, tree(src, installed), new, sides)
+
+        dirty = [p for p in sorted({*writes, *conflicts}) if out("status", "--porcelain", "--ignored", "--", p)]
+        if dirty:
+            die("these files have uncommitted changes; commit or stash them first: " + ", ".join(dirty))
+        if conflicts:
+            print("CONFLICT: nothing was changed. You and upstream both changed these lines:")
+            for path, text in conflicts.items():
+                print(f"\n--- {path}\n{hunks(text)}")
+            print("\nRun again with --mine <path> or --theirs <path> for each file:")
+            print("\n".join(f"  {path}" for path in conflicts))
+            sys.exit(2)
+
+        for path, content in writes.items():
+            if content is None:
+                print(f"removed  {path}")
+                (REPO / path).unlink()
+            else:
+                print(f"{'updated' if local(path) is not None else 'added  '}  {path}")
+                write(path, content, new[path][0] == "100755")
+        if record.get("commit") != head:
+            write(RECORD, (json.dumps(record | {"commit": head}, indent=2) + "\n").encode())
+        for note in notes:
+            print(f"note     {note}")
+
+        if installed == head and not writes:
+            print(f"Already up to date at {head[:7]}.")
+            return
+        print(f"Updated {installed[:7]} -> {head[:7]}. Nothing is committed.")
+        if log := out("log", "--format=  %h %s", f"{installed}..{head}", cwd=src):
+            print(f"Upstream commits:\n{log}")
+        if out("diff", "--name-only", installed, head, "--", "INSTALL.md", cwd=src):
+            print("INSTALL.md changed too: it may ask for new setup in this project. Its diff:")
+            print(out("diff", installed, head, "--", "INSTALL.md", cwd=src))
+
+
+if __name__ == "__main__":
+    main()

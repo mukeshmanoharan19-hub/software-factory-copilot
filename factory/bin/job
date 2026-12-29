@@ -19,7 +19,8 @@ Usage:
   job reject <job>               needs-info or needs-human → rejected, with your reason (stdin) as rejection.md
   job agents <job> <json>        record the routed agent set (called by factory/bin/route)
   job sync <job>                 refresh reviews and gate from the job's files
-  job summary [<job>...]         table of jobs: issue, stage, PR, time
+  job summary [<job>...]         table of jobs: issue, stage, PR, time, tokens
+  job usage [<job>...]           tokens per agent, round and model, from Copilot's debug logs
 
 <job> is a job id (004-dark-mode) or a Jira issue: PROJ-12, or 12 for short.
 """
@@ -33,6 +34,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.dont_write_bytecode = True  # keep __pycache__ out of the user's checkout
+import usage
 from jira import Jira, Refused, order
 
 REPO = Path(__file__).resolve().parents[2]
@@ -128,17 +130,54 @@ def load(job_id):
     return json.loads(path.read_text())
 
 
-def save(job):
-    path = job_dir(job["id"]) / "job.json"
+def write_json(path, data):
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(job, indent=2) + "\n")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
     tmp.replace(path)
+
+
+def save(job):
+    count_tokens([job])
+    write_json(job_dir(job["id"]) / "job.json", job)
 
 
 def all_jobs():
     if not JOBS.exists():
         return []
     return [load(p.name) for p in sorted(JOBS.iterdir()) if (p / "job.json").exists()]
+
+
+def count_tokens(jobs):
+    """Copy the jobs' token counts from Copilot's logs into usage.json, and their totals
+    into `job["tokens"]`. Returns the jobs that changed. The counts are only
+    information, so whatever goes wrong here must not stop a job."""
+    changed = []
+    try:
+        issues = {p.parent.name: json.loads(p.read_text())["issue"] for p in JOBS.glob("*/job.json")}
+        found = usage.scan(REPO, {j["id"]: j["started"] for j in jobs}, issues)
+        for job in jobs:
+            old = usage_runs(job)
+            runs = usage.merge(old, found.get(job["id"], {}))
+            if runs != old:
+                write_json(job_dir(job["id"]) / "usage.json",
+                           {"updated": now(), "total": usage.total(runs.values()), "runs": runs})
+            tokens = usage.total(runs.values()) if runs else None
+            if tokens != job.get("tokens"):
+                job["tokens"] = tokens
+                changed.append(job)
+    except Exception as e:
+        print(f"job: token usage wasn't updated: {type(e).__name__}: {e}", file=sys.stderr)
+    return changed
+
+
+def usage_runs(job):
+    path = job_dir(job["id"]) / "usage.json"
+    return json.loads(path.read_text())["runs"] if path.exists() else {}
+
+
+def refresh_tokens(jobs):
+    for job in count_tokens(jobs):
+        write_json(job_dir(job["id"]) / "job.json", job)
 
 
 def running(jobs):
@@ -523,7 +562,7 @@ def cmd_create(arg):
         "branch": f"factory/{job_id}",
         "worktree": str(REPO / ".worktrees" / job_id),
         "stage": "intake", "round": 0, "round_limit": CONFIG["max_rounds"],
-        "intake": None, "agents": None, "gate": None, "reviews": {},
+        "intake": None, "agents": None, "gate": None, "reviews": {}, "tokens": None,
         "started": now(), "ended": None,
     }
     write_issue_md(job)
@@ -535,6 +574,7 @@ def cmd_queue():
     """Rows in the order to start them. `resume` and `new` rows fit in the
     concurrency slots; the rest show as `hold` until a running job finishes."""
     every = all_jobs()
+    refresh_tokens(every)
     # A job is done once its PR is merged on GitHub.
     for j in every:
         if j["stage"] not in TERMINAL and j["pr"] and pr_state(j) == "MERGED":
@@ -669,14 +709,46 @@ def elapsed(job):
 
 def cmd_summary(args):
     jobs = [resolve(a) for a in args] if args else all_jobs()
-    rows = [("job", "issue", "stage", "round", "pr", "time")]
+    refresh_tokens(jobs)
+    rows = [("job", "issue", "stage", "round", "pr", "time", "tokens")]
     for j in jobs:
         sync(j)  # for display only; the orchestrator owns the saved state
         rows.append((j["id"], j["issue"], j["stage"], str(j["round"]),
-                     f"#{j['pr']}" if j["pr"] else "-", elapsed(j)))
+                     f"#{j['pr']}" if j["pr"] else "-", elapsed(j),
+                     f"{j['tokens']['input'] + j['tokens']['output']:,}" if j.get("tokens") else "-"))
+    print_table(rows)
+
+
+def print_table(rows):
     widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
     for r in rows:
         print("  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip())
+
+
+def cmd_usage(args):
+    jobs = [resolve(a) for a in args] if args else all_jobs()
+    refresh_tokens(jobs)
+    rows = [("job", "agent", "round", "model", "calls", "input", "cached", "output", "total")]
+    numbers = lambda m: tuple(f"{n:,}" for n in (m["calls"], m["input"], m["cached"], m["output"],
+                                                 m["input"] + m["output"]))
+    uncounted = 0
+    for j in jobs:
+        if not j.get("tokens"):
+            continue
+        uncounted += j["tokens"]["uncounted"]
+        for run_ in usage_runs(j).values():
+            for model, m in run_["models"].items():
+                rows.append((j["id"], run_["agent"], str(run_["round"] or "-"), model, *numbers(m)))
+        rows.append((j["id"], "total", "", "", *numbers(j["tokens"])))
+    if len(rows) > 1:
+        print_table(rows)
+        print("\ninput includes cached; total is input + output")
+    if uncounted:
+        print(f"{uncounted} calls reported no token counts and aren't in the numbers")
+    missing = [j["id"] for j in jobs if not j.get("tokens")]
+    if missing:
+        print(f"no token counts for {', '.join(missing)}. VS Code records them only while "
+              f"`{usage.SETTING}` is on.")
 
 
 def main(argv):
@@ -714,6 +786,8 @@ def main(argv):
             print(f"{job['id']}: {job['stage']} round {job['round']} gate {job['gate'] or '-'} {reviews}".rstrip())
         elif cmd == "summary":
             cmd_summary(args)
+        elif cmd == "usage":
+            cmd_usage(args)
         else:
             die(f"bad arguments: {' '.join(argv)}\n\n{__doc__.strip()}")
     except Refused as e:

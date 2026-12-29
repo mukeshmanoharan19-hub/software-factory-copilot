@@ -23,6 +23,8 @@ skim a job on the dashboard and read the detail only where it matters.
 | State | `factory/jobs/<job-id>/` | `job.json` plus every agent's file. Gitignored, local to the machine running the factory. |
 | Spine | `factory/bin/job`, `gate`, `route` | Deterministic. `job` is the only writer of `job.json` and refuses illegal moves. |
 | Jira | `factory/bin/jira.py` | Reads and updates issues for `job`. |
+| Usage | `factory/bin/usage.py` | Reads token counts from Copilot's debug logs for `job`. |
+| Update | `factory/bin/update` | Merges the latest factory into a project. `/factory update-skill` runs it. |
 | Checks | `factory/checks.sh` | The repo's test, lint, typecheck and build commands. The only repo-specific script. |
 | Exit | the PR | Every job ends as a GitHub PR linked from its Jira issue. It merges only after you approve it. |
 
@@ -115,6 +117,24 @@ Done on the dashboard.
 **State is files, so runs resume.** Every fact the orchestrator needs is in
 `factory/jobs/`. If the chat ends or its context is compacted, `run` in a new one
 reads the queue and resumes the job from its stage.
+
+**Token counts are read, never estimated.** An agent can't see how many tokens it
+used, but Copilot's debug logs hold the counts the model reported, with one file
+per subagent. `job` reads them each time it saves a job. A subagent's prompt names
+its job and round, so its file is matched on that. The orchestrator's own calls go
+to the job its scripts were called for, which is approximate only where it moves
+from one job to the next. The counts are copied to `usage.json`, with the total in
+`job.json`, because Copilot deletes old logs. If the logs are off or their format
+changes, the job goes on and the dashboard says there are no counts.
+
+**Updates are merged, not copied.** Installing tailors the agents, config and
+checks to a project, so copying the files again would undo that.
+`factory/upstream.json` records the commit a project installed, and
+`factory/bin/update` uses it as the base of a three-way merge. It writes either
+everything or, on a conflict, nothing, so the scripts never hold conflict
+markers. A project without the record gets the upstream commit its files are
+closest to. Updates change the instructions agents follow, so they run only when
+you ask and are left uncommitted for you to read.
 
 **Issues are in Jira, code is on GitHub.** Merging a PR doesn't close a Jira
 issue by itself, so `job` comments the PR link and moves the issue when it sees

@@ -40,23 +40,32 @@ Copy these files to the same paths in the project, unchanged:
 .github/agents/reviewer-ux.agent.md
 .github/agents/reviewer-ui.agent.md
 .github/agents/approver.agent.md
+.github/skills/factory/SKILL.md
 factory/config.json
 factory/checks.sh
 factory/bin/job
 factory/bin/gate
 factory/bin/route
 factory/bin/jira.py
+factory/bin/usage.py
+factory/bin/update
 factory/dashboard.html
 .env.example
 ```
 
 ```bash
-SRC=https://raw.githubusercontent.com/mukeshmanoharan19-hub/software-factory-copilot/main
+REPO=mukeshmanoharan19-hub/software-factory-copilot BRANCH=main
+SHA=$(git ls-remote "https://github.com/$REPO" "refs/heads/$BRANCH" | cut -f1)
+SRC=https://raw.githubusercontent.com/$REPO/$SHA
 for f in <the paths above, without .env.example if the project has one>; do
   mkdir -p "$(dirname "$f")" && curl -fsSL "$SRC/$f" -o "$f"
 done
-chmod +x factory/checks.sh factory/bin/job factory/bin/gate factory/bin/route
+chmod +x factory/checks.sh factory/bin/job factory/bin/gate factory/bin/route factory/bin/update
+printf '{\n  "repo": "https://github.com/%s",\n  "branch": "%s",\n  "commit": "%s"\n}\n' "$REPO" "$BRANCH" "$SHA" > factory/upstream.json
 ```
+
+`factory/upstream.json` records the installed version, which
+`/factory update-skill` needs to merge later versions. Commit it with the rest.
 
 Don't copy `README.md`, `DESIGN.md`, `INSTALL.md` or `tests/`. They belong to
 the reference, not the user's project.
@@ -182,6 +191,10 @@ Then tell the user, in a few lines:
 - Set the terminal approvals from the reference README's "VS Code" section in
   their User settings, or confirm each command. Don't change their settings for
   them. `job approve` and `job merge` should always ask.
+- To see token usage on the dashboard, turn on
+  `github.copilot.chat.agentDebugLog.fileLogging.enabled` in their User settings
+  and reload the window before the first run. Copilot then also keeps logs of
+  their chats, with their text, on their computer. Leave the choice to them.
 - Run `Developer: Policy Diagnostics` and check that company policy leaves agent
   mode (`ChatAgentMode`) on and doesn't limit customizations to plugins
   (`ChatStrictPluginOnlyCustomization`), which can keep these agents from loading.
@@ -191,6 +204,7 @@ Then tell the user, in a few lines:
   UI reviewers use to look at pages.
 - Label one or two small Jira issues `factory`, pick the `factory` agent in
   Copilot Chat, and send `run`.
+- To get later versions of the factory, send `/factory update-skill`.
 - Every job ends as a PR. Each one waits, its issue labeled
   `factory:needs-human`, until they approve it with `approve PROJ-12`, which
   merges it, or tell the factory what to change.

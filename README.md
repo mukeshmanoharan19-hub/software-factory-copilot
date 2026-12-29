@@ -71,6 +71,7 @@ Pick `factory` in the Copilot Chat agent picker, then send:
 run               drain the queue: every open `factory` issue, one by one; also resumes
 run PROJ-12       one issue now
 approve PROJ-12   approve that issue's PR and merge it
+update-skill      pull the latest factory into this project
 <anything else>   talk to the factory: ask about jobs, give feedback, file a feature
 ```
 
@@ -80,6 +81,32 @@ the base branch, runs the checks again and merges it. You can also merge the PR
 on GitHub, which skips that last sync and check. To change a PR, tell the
 factory what you want. To drop a job that waits on you or on its author, tell
 the factory to reject it.
+
+## Update
+
+In your project, send this in Copilot Chat, with any agent that can use the
+terminal:
+
+```
+/factory update-skill
+```
+
+It gets the latest version of this repository and merges it into the factory
+files in your project. Your changes to the agents stay, your values in
+`config.json` win, and `checks.sh` is never touched. If you and this repository
+changed the same lines, nothing is written until you choose which to keep. The
+result is left uncommitted for you to review, commit and push.
+
+It won't run while a job is in progress, or over uncommitted changes to files it
+needs to update. `factory/upstream.json` records which version you have.
+
+If you installed the factory before this command existed, run this once from your
+project's root; after that the command is there:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mukeshmanoharan19-hub/software-factory-copilot/main/factory/bin/update -o factory/bin/update
+chmod +x factory/bin/update && factory/bin/update
+```
 
 ## Jira
 
@@ -154,6 +181,19 @@ only in a container or VM.
 | `ChatStrictPluginOnlyCustomization` | On: agents in `.github/agents/` may not load. |
 | `ChatToolsTerminalEnableAutoApprove` | Off: you confirm every command. |
 
+**Token usage.** Copilot Chat can log how many tokens each model call used, and
+the factory reads the counts from there. It is off by default. Add this to your
+**User** settings and reload the window before you start a run:
+
+```json
+"github.copilot.chat.agentDebugLog.fileLogging.enabled": true
+```
+
+Copilot then also keeps logs of your chats, including their text, in VS Code's
+storage folder on your computer. The factory copies only the counts, model names
+and times. The setting is experimental, so an update to Copilot can change it.
+Work done while it was off can't be counted later.
+
 **Model.** Every agent uses the model you pick in chat. To give one agent another
 model your company allows, add `model:` to its file in `.github/agents/`.
 
@@ -170,13 +210,17 @@ model your company allows, add `model:` to its file in `.github/agents/`.
   reviewer-ux.agent.md        only when intake flags `ui`
   reviewer-ui.agent.md        only when intake flags `ui`
   approver.agent.md           checks the PR and recommends; you approve
+.github/skills/factory/
+  SKILL.md                    the /factory update-skill command
 factory/
   config.json                 Jira project, rounds, labels, routing, protected paths
   checks.sh                   your repo's checks (the installer fills it in)
   bin/job                     the only writer of job.json; refuses illegal moves; merges
   bin/gate                    runs checks.sh in a job's worktree → round-N/checks.md
   bin/route                   risk + surfaces → the job's reviewers
+  bin/update                  merges the latest factory into your project
   bin/jira.py                 reads and updates Jira issues
+  bin/usage.py                reads token counts from Copilot's debug logs
   dashboard.html              the board
 tests/                        tests for the scripts: python3 -m unittest discover tests
 .env.example                  the Jira credentials to put in .env
@@ -193,9 +237,17 @@ cd factory && python3 -m http.server --bind 127.0.0.1
 ```
 
 Open <http://localhost:8000/dashboard.html>. Each job is a card with its issue
-and PR, a row of gate and review chips per round, its risk and its time. Click a
-card to read every file the job wrote; each one opens with a short summary of
-what happened in that step.
+and PR, a row of gate and review chips per round, its risk, its time and the
+tokens it used. Click a card to read every file the job wrote; each one opens
+with a short summary of what happened in that step.
+
+**Token usage**, at the top of the list in an open card, breaks a job's tokens
+down by agent, round and model. The header shows the total for all jobs. The
+numbers need the [token usage setting](#vs-code), and are updated whenever the
+factory moves a job. `factory/bin/job usage` updates them now and prints the same
+breakdown; `factory/bin/job usage PROJ-12` does it for one job. If your Copilot
+logs are somewhere unusual, such as a portable VS Code, set
+`FACTORY_COPILOT_LOGS` to their `debug-logs` folder.
 
 ## Safety
 
