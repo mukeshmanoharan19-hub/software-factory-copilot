@@ -96,15 +96,18 @@ Fill in `factory/config.json`:
 ```
 
 Create a token at
-<https://id.atlassian.com/manage-profile/security/api-tokens> and export your
-credentials in your shell profile (such as `~/.zshrc`), so the terminals VS Code
-opens have them. Restart VS Code afterwards. Never put the token in the repo or
-in a chat.
+<https://id.atlassian.com/manage-profile/security/api-tokens>. Copy
+`.env.example` to `.env` in the project's root and fill in your credentials:
 
 ```bash
-export JIRA_EMAIL=you@acme.com
-export JIRA_API_TOKEN=...
+JIRA_EMAIL=you@acme.com
+JIRA_API_TOKEN=...
 ```
+
+`.env` is gitignored: never commit it, and never paste the token in a chat. The
+factory reads only these two keys from it, and expects every line to be a
+comment or a single-line `KEY=value`. You can export the variables in your shell
+profile instead; exported values win over `.env`.
 
 To check the connection, run `factory/bin/job queue` in a VS Code terminal.
 
@@ -118,8 +121,8 @@ PR, and moves the issue to `done_status` once the PR merges. Set `done_status` t
   trusts everyone who can edit the project's issues.
 - **Edits after labeling.** Someone else can still change an issue's text after
   you label it. Read the issue when you label it, and the PR before you approve.
-- **Your token.** Every agent with a terminal can read its environment, token
-  included. Use an account that can only reach this project.
+- **Your token.** Every agent with a terminal can read `.env` and its
+  environment, token included. Use an account that can only reach this project.
 
 ## VS Code
 
@@ -176,6 +179,7 @@ factory/
   bin/jira.py                 reads and updates Jira issues
   dashboard.html              the board
 tests/                        tests for the scripts: python3 -m unittest discover tests
+.env.example                  the Jira credentials to put in .env
 INSTALL.md                    instructions for the installing agent
 DESIGN.md                     how it works and why
 ```

@@ -326,6 +326,12 @@ function verdictOf(line) {
   return m ? m[1] : 'invalid'
 }
 
+function reviewerNames(job) {
+  const reviewers = job.agents?.reviewers
+  if (Array.isArray(reviewers)) return reviewers
+  return reviewers && typeof reviewers === 'object' ? Object.keys(reviewers) : []
+}
+
 // A round's verdicts come from its files: the gate first, then each routed reviewer.
 async function roundVerdicts(job, n) {
   const key = `${job.id}/${n}`
@@ -333,7 +339,7 @@ async function roundVerdicts(job, n) {
   const dir = `jobs/${job.id}/round-${n}/`
   const v = { gate: verdictOf(await fetchFirst(dir + 'checks.md')), reviews: {} }
   if (v.gate === 'PASS') {
-    await Promise.all((job.agents?.reviewers || []).map(async (r) => {
+    await Promise.all(reviewerNames(job).map(async (r) => {
       v.reviews[r] = verdictOf(await fetchFirst(`${dir}review-${r}.md`))
     }))
   }
@@ -351,7 +357,7 @@ function roundRow(job, n, v) {
   const current = n === job.round
   const cells = [chip('gate', v.gate, current && job.stage === 'gate', 'gate', 'gate')]
   if (v.gate === 'PASS') {
-    for (const r of job.agents.reviewers) {
+    for (const r of reviewerNames(job)) {
       cells.push(chip(SHORT[r] || r, v.reviews[r], current && job.stage === 'review', r))
     }
   }

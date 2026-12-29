@@ -23,7 +23,8 @@ Stop and tell the user if any of these fail:
 - `python3 --version` is 3.10 or later. The scripts use only the standard
   library.
 - None of the files in step 1 already exist. If one does, show the user the
-  clash and ask before overwriting.
+  clash and ask before overwriting. `.env.example` is the exception: if the
+  project has one, keep it and append the reference's two lines.
 
 ## 1. Copy
 
@@ -46,11 +47,12 @@ factory/bin/gate
 factory/bin/route
 factory/bin/jira.py
 factory/dashboard.html
+.env.example
 ```
 
 ```bash
 SRC=https://raw.githubusercontent.com/mukeshmanoharan19-hub/software-factory-copilot/main
-for f in <the paths above>; do
+for f in <the paths above, without .env.example if the project has one>; do
   mkdir -p "$(dirname "$f")" && curl -fsSL "$SRC/$f" -o "$f"
 done
 chmod +x factory/checks.sh factory/bin/job factory/bin/gate factory/bin/route
@@ -86,9 +88,10 @@ worktree as its working directory. It must be non-interactive, must not rewrite 
   `project_key`, an `issue_type` the project has, and the `done_status` a merged
   issue moves to (`""` leaves the status alone). Ask who besides the user may
   queue work and put their account ids in `trusted_accounts`; don't use `"*"`
-  unless the user asks for it. The user exports `JIRA_EMAIL` and
-  `JIRA_API_TOKEN` in their shell profile themselves: never ask for the token in
-  the chat, print it, or write it to a file.
+  unless the user asks for it. The user copies `.env.example` to
+  `.env` in the project's root (or adds the two keys to the `.env` they have) and
+  fills in `JIRA_EMAIL` and `JIRA_API_TOKEN` themselves: never ask for the token
+  in the chat, print it, or write it to a file. Don't open their `.env`.
 - Leave `concurrency`, `max_rounds`, `routing` and `surface_reviewers` as they
   are unless the user asks.
 
@@ -103,7 +106,8 @@ one-line replies:
 - `approver.agent.md`: what a human must always see in this project, added to the
   list of things to point out.
 - `intake.agent.md`: one line under **Decide** saying what the project is for, so
-  intake can tell what belongs.
+  intake can tell what belongs. Say there whether tests, CI and development-only
+  dependencies belong too, or intake may reject issues that ask for them.
 
 **`AGENTS.md`** (or `.github/copilot-instructions.md`, whichever the project
 uses; create `AGENTS.md` if neither exists). Every agent reads it. Make sure it
@@ -128,20 +132,27 @@ open http://localhost:8000/dashboard.html.
 Each job works in its own git worktree, a full checkout of the repo at
 `.worktrees/<job-id>` (gitignored). A tool run from the repo root that doesn't
 read `.gitignore` sees those copies too; exclude `.worktrees/` in its config.
+
+The factory reads `JIRA_EMAIL` and `JIRA_API_TOKEN` from the project-root
+`.env` when it starts a Jira operation. Copy `.env.example` to `.env` and fill
+in the credentials locally; `.env` is gitignored and must never be committed.
 ```
 
-**`.gitignore`.** Append these two lines:
+**`.gitignore`.** Append these lines, skipping any it already has:
 
 ```gitignore
 /factory/jobs/
 /.worktrees/
+.env
 ```
 
+`.env` holds the user's Jira token. If git already tracks one
+(`git ls-files .env`), stop and tell the user before they put the token in it.
 `factory/jobs/` is runtime state (job metadata, specs, reviews, check logs)
 local to the machine running the factory. Each job's worktree is a full
-checkout in `.worktrees/<job-id>`. Neither belongs in the repo. Everything you
+checkout in `.worktrees/<job-id>`. None of these belongs in the repo. Everything you
 copied in step 1 does: the agents in `.github/agents/` and the rest of `factory/`
-are part of the project and get committed, so ignore only these two paths.
+are part of the project and get committed, so ignore only these paths.
 
 ## 3. Verify
 
@@ -149,13 +160,13 @@ are part of the project and get committed, so ignore only these two paths.
    If it fails there, the factory can never pass a job: fix the
    script (not the project) or tell the user what's broken.
 2. `factory/bin/job queue` runs without an error. It needs `JIRA_EMAIL` and
-   `JIRA_API_TOKEN` in the terminal's environment; if they aren't set, tell the
-   user to export them in their shell profile, restart VS Code and run it.
+   `JIRA_API_TOKEN` in the project's `.env` or the terminal's environment; if
+   they aren't set, tell the user to fill in `.env` and run it.
 3. Each file in `.github/agents/` has only these frontmatter keys: `name`,
    `description`, `tools`, `user-invocable`, and `argument-hint` on the factory
    agent (plus `model` if the user asked for one).
 4. `python3 -m json.tool factory/config.json` succeeds.
-5. `git check-ignore factory/jobs/x .worktrees/x` prints both paths, and
+5. `git check-ignore factory/jobs/x .worktrees/x .env` prints all three paths, and
    `git status --porcelain --untracked-files=all` lists every file from step 1
    as committable.
 

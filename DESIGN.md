@@ -132,9 +132,11 @@ comments is plain text anyone can type, so it counts only from those accounts to
 - Issue text reaches agents as quoted data in `issue.md`, with comments only
   from the issue's author and the factory's operator. It is never part of a
   prompt. Intake, which reads it first, has no terminal.
-- Jira credentials come from the environment. The gate removes them before it
-  runs `checks.sh`, but agents with a terminal can read them, so use an account
-  limited to the project.
+- Jira credentials come from the environment or the main checkout's gitignored
+  `.env`, which `jira.py` reads for those two keys only. The gate removes them
+  from the environment before it runs `checks.sh`, but the branch's code and
+  agents with a terminal can still read the file, so use an account limited to
+  the project.
 - Agents are told to push only `factory/*` branches and never to run the factory's
   scripts. Only `factory/bin/job` merges, after you approve, through
   `gh pr merge`. Agents share your terminal and `gh` login, so these are rules,

@@ -259,4 +259,5 @@ isn't clear which job they mean, or whether it's feedback or a new feature, ask.
 - Subagents push only their `factory/<job-id>` branch. Merges happen only after
   the user approves, through `factory/bin/job approve`. The factory never deploys.
 - One PR per issue, at most `max_rounds` rounds per job.
-- Never print, read out or write down `JIRA_API_TOKEN`.
+- Never print or reveal `JIRA_API_TOKEN`. The factory may load it from the
+  project's gitignored `.env`; never put it in tracked files, issues, or prompts.

@@ -7,7 +7,7 @@
 
 `trusted` holds the ids of the accounts whose comments agents may read, and
 `factory` marks comments the factory wrote. Credentials come from JIRA_EMAIL and
-JIRA_API_TOKEN in the environment, never from a file.
+JIRA_API_TOKEN in the environment or the project-root .env file.
 """
 
 import base64
@@ -18,9 +18,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 MARKER = "(Posted by the software factory)"
 MAX_TEXT = 32000  # Jira rejects comments and descriptions over 32,767 characters
+JIRA_ENV_KEYS = {"JIRA_EMAIL", "JIRA_API_TOKEN"}
 
 
 class Refused(Exception):
@@ -39,10 +41,41 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _load_project_env():
+    """Read only Jira credentials from this checkout's simple .env file."""
+    path = Path(__file__).resolve().parents[2] / ".env"
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        raise Refused(f"could not read project .env: {e}") from None
+
+    for number, line in enumerate(lines, start=1):
+        entry = line.strip()
+        if not entry or entry.startswith("#"):
+            continue
+        if entry.startswith("export "):
+            entry = entry[7:].lstrip()
+        key, separator, value = entry.partition("=")
+        key = key.strip()
+        if not separator or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            raise Refused(f"invalid project .env entry on line {number}")
+        if key not in JIRA_ENV_KEYS or os.environ.get(key):
+            continue
+        value = value.strip()
+        if value[:1] in {"'", '"'}:
+            if len(value) < 2 or value[-1] != value[0]:
+                raise Refused(f"unclosed quote in project .env on line {number}")
+            value = value[1:-1]
+        os.environ[key] = value
+
+
 class Jira:
     """Jira Cloud's REST API v2, whose text fields are plain wiki-markup strings."""
 
     def __init__(self, config):
+        _load_project_env()
         self.queue = config["labels"]["queue"]
         self.config = config.get("jira") or {}
         self.project = self.config.get("project_key", "").upper()
@@ -59,7 +92,7 @@ class Jira:
     def _request(self, method, path, query=None, body=None):
         email, token = os.environ.get("JIRA_EMAIL"), os.environ.get("JIRA_API_TOKEN")
         if not email or not token:
-            raise Refused("set JIRA_EMAIL and JIRA_API_TOKEN in the environment to use Jira")
+            raise Refused("set JIRA_EMAIL and JIRA_API_TOKEN in the project .env or environment to use Jira")
         url = f"{self.url}/rest/api/2/{path}"
         if query:
             url += "?" + urllib.parse.urlencode(query)

@@ -402,6 +402,24 @@ class JiraIssues(Factory):
         self.configure(jira={"url": "http://acme.atlassian.net"})
         self.assertIn("https URL", self.script("job", "queue", code=1))
 
+    def test_credentials_from_the_project_env_file(self):
+        self.jira.add(1)
+        del self.env["JIRA_EMAIL"], self.env["JIRA_API_TOKEN"]
+        env = self.repo / ".env"
+        env.write_text("# Jira\nOTHER=x\nexport JIRA_EMAIL='op@test'\nJIRA_API_TOKEN=\"secret\"\n")
+        self.assertIn("new\tPROJ-1", self.script("job", "queue"))
+        # An exported value wins over the file.
+        self.env["JIRA_API_TOKEN"] = "wrong"
+        self.assertIn("check JIRA_EMAIL", self.script("job", "queue", code=1))
+        del self.env["JIRA_API_TOKEN"]
+        for text, problem in (((ROOT / ".env.example").read_text(), "set JIRA_EMAIL and JIRA_API_TOKEN"),
+                              ("JIRA_API_TOKEN='secret\n", "unclosed quote in project .env on line 1"),
+                              ("\nsecret\n", "invalid project .env entry on line 2")):
+            env.write_text(text)
+            out = self.script("job", "queue", code=1)
+            self.assertIn(problem, out)
+            self.assertNotIn("secret", out)
+
 
 class Agents(unittest.TestCase):
     """The agent files VS Code loads from .github/agents."""
