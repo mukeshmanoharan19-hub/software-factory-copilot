@@ -260,9 +260,9 @@
 <div id="banner"></div>
 <main class="board" id="board"></main>
 <footer>
-  <span>/factory run</span>
-  <span>/factory run &lt;n&gt;</span>
-  <span>/factory &lt;anything&gt;</span>
+  <span>In VS Code, pick the factory agent, then: run</span>
+  <span>run PROJ-12</span>
+  <span>or anything else</span>
   <span id="totals"></span>
 </footer>
 
@@ -285,8 +285,8 @@
 <script>
 const POLL_MS = 2000
 const COLUMNS = [
-  { label: 'Intake', who: 'intake · fable', stages: ['intake', 'needs-info'] },
-  { label: 'Spec', who: 'spec-writer · opus', stages: ['spec'] },
+  { label: 'Intake', who: 'intake', stages: ['intake', 'needs-info'] },
+  { label: 'Spec', who: 'spec-writer', stages: ['spec'] },
   { label: 'Build', who: 'builder · gate', stages: ['build', 'gate'] },
   { label: 'Review', who: 'routed reviewers', stages: ['review'] },
   { label: 'Approve', who: 'approver · merge once you approve', stages: ['approve', 'merging'] },
@@ -333,7 +333,7 @@ async function roundVerdicts(job, n) {
   const dir = `jobs/${job.id}/round-${n}/`
   const v = { gate: verdictOf(await fetchFirst(dir + 'checks.md')), reviews: {} }
   if (v.gate === 'PASS') {
-    await Promise.all(Object.keys(job.agents?.reviewers || {}).map(async (r) => {
+    await Promise.all((job.agents?.reviewers || []).map(async (r) => {
       v.reviews[r] = verdictOf(await fetchFirst(`${dir}review-${r}.md`))
     }))
   }
@@ -351,7 +351,7 @@ function roundRow(job, n, v) {
   const current = n === job.round
   const cells = [chip('gate', v.gate, current && job.stage === 'gate', 'gate', 'gate')]
   if (v.gate === 'PASS') {
-    for (const r of Object.keys(job.agents.reviewers)) {
+    for (const r of job.agents.reviewers) {
       cells.push(chip(SHORT[r] || r, v.reviews[r], current && job.stage === 'review', r))
     }
   }
@@ -364,12 +364,10 @@ function elapsed(job) {
   return min >= 60 ? `${Math.floor(min / 60)}h${String(min % 60).padStart(2, '0')}m` : `${min}m`
 }
 
-// The example jobs keep their issue and PR numbers but have no URLs.
-const link = (url, text) =>
-  url ? `<a href="${esc(url)}" target="_blank" rel="noopener">${text}</a>` : `<span>${text}</span>`
+const link = (url, text) => `<a href="${esc(url)}" target="_blank" rel="noopener">${text}</a>`
 
 function links(job) {
-  const out = [link(job.issue_url, `issue #${job.issue}`)]
+  const out = [link(job.issue_url, esc(job.issue))]
   if (job.pr) out.push(link(job.pr_url, `PR #${job.pr}`))
   return out.join('')
 }
@@ -385,7 +383,6 @@ function card(job, rounds) {
   const risk = job.intake?.risk
   const meta = [
     risk ? `<span class="risk-${esc(risk)}">${esc(risk)}</span>` : '',
-    `<span>$${Number(job.cost_usd).toFixed(2)}</span>`,
     `<span>${elapsed(job)}</span>`,
   ].join('')
   return `
@@ -400,7 +397,7 @@ function card(job, rounds) {
       <div class="links">${links(job)}</div>
       ${rounds.length ? `<div class="rounds">${rounds.join('')}</div>` : ''}
       <div class="meta">${meta}</div>
-      ${human ? `<div class="hint">${job.pr ? `review PR #${job.pr}, then /factory approve #${job.issue}<br>` : ''}or give feedback: /factory &lt;anything&gt;</div>` : ''}
+      ${human ? `<div class="hint">${job.pr ? `review PR #${job.pr}, then tell the factory agent: approve ${esc(job.issue)}<br>` : ''}or give it feedback</div>` : ''}
     </article>`
 }
 
@@ -429,8 +426,7 @@ async function render() {
     $('banner').innerHTML = banner
   }
   const running = jobs.filter((j) => LIVE.has(j.stage)).length
-  const cost = jobs.reduce((sum, j) => sum + Number(j.cost_usd), 0)
-  $('totals').textContent = `${running} running · $${cost.toFixed(2)} API-equivalent`
+  $('totals').textContent = `${running} running`
 }
 
 async function poll() {
@@ -503,7 +499,7 @@ const firstLines = new Map()
 async function refreshDrawer() {
   const job = jobs.find((j) => j.id === openJobId)
   if (!job) return
-  $('d-num').textContent = `${job.id} · ${job.stage}${job.round ? ` · round ${job.round}` : ''} · $${Number(job.cost_usd).toFixed(2)} · ${elapsed(job)}`
+  $('d-num').textContent = `${job.id} · ${job.stage}${job.round ? ` · round ${job.round}` : ''} · ${elapsed(job)}`
   $('d-title').textContent = job.title
   $('d-links').innerHTML = links(job)
 

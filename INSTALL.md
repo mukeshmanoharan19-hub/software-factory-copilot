@@ -15,10 +15,11 @@ becomes `https://raw.githubusercontent.com/<org>/<repo>/<branch>/<dir>/<path>`.
 Stop and tell the user if any of these fail:
 
 - It's a git repo with an `origin` on GitHub, and `gh auth status` shows a user
-  who can push to it and manage its labels.
+  who can push to it.
 - Its default branch (`gh repo view --json defaultBranchRef`) exists on
   `origin`.
-- `claude --version` is 2.1.257 or later (the intake agent runs on Fable).
+- The user's issues are in Jira Cloud (`https://<site>.atlassian.net`). Jira
+  Server and Data Center aren't supported.
 - `python3 --version` is 3.10 or later. The scripts use only the standard
   library.
 - None of the files in step 1 already exist. If one does, show the user the
@@ -29,20 +30,21 @@ Stop and tell the user if any of these fail:
 Copy these files to the same paths in the project, unchanged:
 
 ```
-.claude/skills/factory/SKILL.md
-.claude/agents/intake.md
-.claude/agents/spec-writer.md
-.claude/agents/builder.md
-.claude/agents/reviewer-code.md
-.claude/agents/reviewer-security.md
-.claude/agents/reviewer-ux.md
-.claude/agents/reviewer-ui.md
-.claude/agents/approver.md
+.github/agents/factory.agent.md
+.github/agents/intake.agent.md
+.github/agents/spec-writer.agent.md
+.github/agents/builder.agent.md
+.github/agents/reviewer-code.agent.md
+.github/agents/reviewer-security.agent.md
+.github/agents/reviewer-ux.agent.md
+.github/agents/reviewer-ui.agent.md
+.github/agents/approver.agent.md
 factory/config.json
 factory/checks.sh
 factory/bin/job
 factory/bin/gate
 factory/bin/route
+factory/bin/jira.py
 factory/dashboard.html
 ```
 
@@ -54,17 +56,17 @@ done
 chmod +x factory/checks.sh factory/bin/job factory/bin/gate factory/bin/route
 ```
 
-Don't copy `README.md`, `DESIGN.md`, `INSTALL.md`, `examples/` or `docs/`.
-They describe the reference, not the user's project.
+Don't copy `README.md`, `DESIGN.md`, `INSTALL.md` or `tests/`. They belong to
+the reference, not the user's project.
 
 ## 2. Adapt
 
 **`factory/checks.sh`.** Replace the placeholder with the project's real
 checks: install dependencies if a fresh worktree needs them, then lint,
 typecheck, tests and build, whichever the project has. Find them in
-`AGENTS.md`, `CLAUDE.md`, `package.json` scripts, `Makefile`, `pyproject.toml`
-and CI config. The script runs with a job's worktree as its working directory.
-It must be non-interactive, must not rewrite files (no `--fix`, no
+`AGENTS.md`, `.github/copilot-instructions.md`, `package.json` scripts,
+`Makefile`, `pyproject.toml` and CI config. The script runs with a job's
+worktree as its working directory. It must be non-interactive, must not rewrite files (no `--fix`, no
 `--update-snapshots`), and must exit non-zero on any failure. Keep
 `set -euo pipefail`.
 
@@ -80,24 +82,32 @@ It must be non-interactive, must not rewrite files (no `--fix`, no
   Add a path only when no job should ever change it. They are fnmatch
   patterns, so `*` also matches `/`.
 - `ports`: move `base` if the project already uses ports 5100–5199.
-- Leave `concurrency`, `max_rounds`, `routing`, `surface_reviewers` and
-  `prices_usd_per_mtok` as they are unless the user asks.
+- `jira`: ask the user for `url` (`https://<site>.atlassian.net`),
+  `project_key`, an `issue_type` the project has, and the `done_status` a merged
+  issue moves to (`""` leaves the status alone). Ask who besides the user may
+  queue work and put their account ids in `trusted_accounts`; don't use `"*"`
+  unless the user asks for it. The user exports `JIRA_EMAIL` and
+  `JIRA_API_TOKEN` in their shell profile themselves: never ask for the token in
+  the chat, print it, or write it to a file.
+- Leave `concurrency`, `max_rounds`, `routing` and `surface_reviewers` as they
+  are unless the user asks.
 
 **Agents.** The checklists are general on purpose. Tailor them to the stack
-without changing their structure, file names, first-line formats or one-line
-replies:
+without changing their structure, file names, frontmatter, first-line formats or
+one-line replies:
 
-- `reviewer-security.md`: this project's hot spots (its auth, its data access
+- `reviewer-security.agent.md`: this project's hot spots (its auth, its data access
   rules, its payment and webhook code, where user input meets queries or HTML).
-- `reviewer-ui.md`: where the design tokens, theme and shared components live.
-- `reviewer-ux.md`: the kinds of users the app has.
-- `approver.md`: what a human must always see in this project, added to the
+- `reviewer-ui.agent.md`: where the design tokens, theme and shared components live.
+- `reviewer-ux.agent.md`: the kinds of users the app has.
+- `approver.agent.md`: what a human must always see in this project, added to the
   list of things to point out.
-- `intake.md`: one line under **Decide** saying what the project is for, so
+- `intake.agent.md`: one line under **Decide** saying what the project is for, so
   intake can tell what belongs.
 
-**`AGENTS.md`** (or `CLAUDE.md`, whichever the project uses; create `AGENTS.md`
-if neither exists). Every agent reads it. Make sure it says:
+**`AGENTS.md`** (or `.github/copilot-instructions.md`, whichever the project
+uses; create `AGENTS.md` if neither exists). Every agent reads it. Make sure it
+says:
 
 - how to set up a fresh checkout (install dependencies, env files to copy);
 - how to start the dev server on a given port, if the project has one;
@@ -108,10 +118,11 @@ Then add a short section:
 ```markdown
 ## Software factory
 
-`/factory run` builds every open GitHub issue labeled `factory` through
-intake → spec → build → gate → review → approve, one PR per issue. State is in
+The `factory` agent in VS Code Copilot Chat builds every open Jira issue labeled
+`factory` through intake → spec → build → gate → review → approve, one PR per
+issue. Send it `run`. State is in
 `factory/jobs/` (gitignored); `factory/bin/job` is its only writer. Checks:
-`factory/checks.sh`. Dashboard: `cd factory && python3 -m http.server`, then
+`factory/checks.sh`. Dashboard: `cd factory && python3 -m http.server --bind 127.0.0.1`, then
 open http://localhost:8000/dashboard.html.
 
 Each job works in its own git worktree, a full checkout of the repo at
@@ -129,31 +140,24 @@ read `.gitignore` sees those copies too; exclude `.worktrees/` in its config.
 `factory/jobs/` is runtime state (job metadata, specs, reviews, check logs)
 local to the machine running the factory. Each job's worktree is a full
 checkout in `.worktrees/<job-id>`. Neither belongs in the repo. Everything you
-copied in step 1 does: the skill in `.claude/skills/factory/`, the agents in
-`.claude/agents/` and the rest of `factory/` are part of the project and get
-committed, so ignore only these two paths, never `.claude/` or `factory/`.
-
-**Labels.** Create them on GitHub:
-
-```bash
-gh label create factory --color 5319E7 --description "Build this with the software factory"
-gh label create factory:needs-info --color FBCA04 --description "The factory asked the author a question"
-gh label create factory:needs-human --color D93F0B --description "The factory needs a human decision on the PR"
-```
+copied in step 1 does: the agents in `.github/agents/` and the rest of `factory/`
+are part of the project and get committed, so ignore only these two paths.
 
 ## 3. Verify
 
 1. In the project root, on the current branch, `bash factory/checks.sh` exits 0.
    If it fails there, the factory can never pass a job: fix the
    script (not the project) or tell the user what's broken.
-2. `factory/bin/job queue` runs without an error.
-3. Each file in `.claude/agents/` has only these frontmatter keys: `name`,
-   `description`, `tools`, `model`, and `hooks` on the builder. Claude Code
-   ignores unknown keys without a warning, so a typo silently changes behaviour.
+2. `factory/bin/job queue` runs without an error. It needs `JIRA_EMAIL` and
+   `JIRA_API_TOKEN` in the terminal's environment; if they aren't set, tell the
+   user to export them in their shell profile, restart VS Code and run it.
+3. Each file in `.github/agents/` has only these frontmatter keys: `name`,
+   `description`, `tools`, `user-invocable`, and `argument-hint` on the factory
+   agent (plus `model` if the user asked for one).
 4. `python3 -m json.tool factory/config.json` succeeds.
 5. `git check-ignore factory/jobs/x .worktrees/x` prints both paths, and
    `git status --porcelain --untracked-files=all` lists every file from step 1
-   (the skill, the agents and `factory/`) as committable.
+   as committable.
 
 ## 4. Hand over
 
@@ -164,12 +168,18 @@ so the install must be on that branch there before the first run.
 
 Then tell the user, in a few lines:
 
-- Label one or two small issues `factory`, then run `/factory run` in Claude
-  Code from the project root.
-- Every job ends as a PR. Each one waits, labeled
-  `factory:needs-human`, until they approve it with `/factory approve <n>`,
-  which merges it, or say what to change with `/factory <anything>`.
-- Intake runs on Fable, once per issue. Depending on their plan, Fable can
-  bill to usage credits rather than the plan's included usage.
-- To start carefully, set `concurrency` to 1 in `factory/config.json` and read
-  every PR until they trust it.
+- Set the terminal approvals from the reference README's "VS Code" section in
+  their User settings, or confirm each command. Don't change their settings for
+  them. `job approve` and `job merge` should always ask.
+- Run `Developer: Policy Diagnostics` and check that company policy leaves agent
+  mode (`ChatAgentMode`) on and doesn't limit customizations to plugins
+  (`ChatStrictPluginOnlyCustomization`), which can keep these agents from loading.
+- Protect the base branch on GitHub so that a merge needs a review. PRs open
+  under the user's login, so a colleague has to give it.
+- For UI work, install the `agent-browser` CLI, which the builder and the UX and
+  UI reviewers use to look at pages.
+- Label one or two small Jira issues `factory`, pick the `factory` agent in
+  Copilot Chat, and send `run`.
+- Every job ends as a PR. Each one waits, its issue labeled
+  `factory:needs-human`, until they approve it with `approve PROJ-12`, which
+  merges it, or tell the factory what to change.

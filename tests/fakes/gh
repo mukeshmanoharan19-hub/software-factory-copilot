@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""Just enough of `gh` for the tests. State is a JSON file at $FAKE_GH_STATE."""
+import fcntl
+import json
+import os
+import subprocess
+import sys
+
+path = os.environ["FAKE_GH_STATE"]
+lock = open(path + ".lock", "w")
+fcntl.flock(lock, fcntl.LOCK_EX)
+state = json.load(open(path))
+args = sys.argv[1:]
+
+
+def opt(name, default=None):
+    return args[args.index(name) + 1] if name in args else default
+
+
+def pick(item):
+    return {k: item[k] for k in opt("--json").split(",")}
+
+
+group, action = args[0], args[1]
+if group == "api":
+    print("operator")
+elif group == "pr" and action == "create":
+    n = 100 + len(state["prs"]) + 1
+    state["prs"][str(n)] = {"number": n, "url": f"https://gh.test/pull/{n}", "state": "OPEN", "isDraft": True,
+                            "head": opt("--head"), "title": opt("--title"), "body": opt("--body"), "comments": []}
+elif group == "pr" and action == "list":
+    print(json.dumps([pick(p) for p in state["prs"].values() if p["head"] == opt("--head") and p["state"] == "OPEN"]))
+elif group == "pr":
+    pr = state["prs"][args[2]]
+    if action == "view":
+        print(json.dumps(pick(pr)))
+    elif action == "ready":
+        pr["isDraft"] = False
+    elif action == "comment":
+        pr["comments"].append(opt("--body"))
+    elif action == "close":
+        pr["state"] = "CLOSED"
+    elif action == "merge":
+        subprocess.run(["git", "push", "-q", "origin", f"origin/{pr['head']}:main"], check=True)
+        pr["state"] = "MERGED"
+else:
+    sys.exit(f"fake gh: {args}")
+json.dump(state, open(path, "w"))

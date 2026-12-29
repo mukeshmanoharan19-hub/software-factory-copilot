@@ -1,14 +1,14 @@
-# Software Factory for Claude Code
+# Software Factory for VS Code Copilot and Jira
 
-A software factory that works through your GitHub issues. Label an issue
-`factory`, run `/factory run`, and agents decide whether it's worth building,
-write a spec, build it, test it with your own checks, review it, and open a
-pull request that closes the issue. Nothing merges until you
-approve it.
+A software factory that works through your Jira issues. Label an issue
+`factory`, pick the `factory` agent in VS Code Copilot Chat, and send `run`.
+Agents decide whether it's worth building, write a spec, build it, test it with
+your own checks, review it, and open a pull request on GitHub. Nothing merges
+until you approve it.
 
 ## Install
 
-Open Claude Code in your project and paste:
+Open your project in VS Code, switch Copilot Chat to agent mode, and paste:
 
 ```text
 Install this software factory in this project from the reference repository:
@@ -16,82 +16,166 @@ Install this software factory in this project from the reference repository:
 https://github.com/mukeshmanoharan19-hub/software-factory
 ```
 
-Your agent reads [`INSTALL.md`](INSTALL.md), copies the skill, agents, scripts
-and dashboard, fills `factory/checks.sh` with your project's real test, lint,
-typecheck and build commands, tailors the reviewers to your stack, creates the
-GitHub labels, and checks that `checks.sh` passes on `main`.
+Copilot reads [`INSTALL.md`](INSTALL.md), copies the agents, scripts and
+dashboard, fills `factory/checks.sh` with your project's real test, lint,
+typecheck and build commands, connects your Jira project, tailors the reviewers
+to your stack, and checks that `checks.sh` passes on your branch.
 
-You need Claude Code 2.1.257 or later, `python3`, and an authenticated
-[`gh`](https://cli.github.com/) that can push to the repo.
+You need:
+
+- VS Code with GitHub Copilot, agent mode, and custom agents with subagents.
+- A Jira Cloud project. Jira Server and Data Center aren't supported.
+- The code on GitHub, and an authenticated [`gh`](https://cli.github.com/) that
+  can push to it.
+- `python3` 3.10 or later.
+- For projects with a UI, the `agent-browser` CLI, so the UX and UI reviewers can
+  open pages.
+
+Then set up [Jira](#jira) and [VS Code](#vs-code).
 
 ## The loop
 
 ```
-issues labeled `factory`
+Jira issues labeled `factory`
         │
         ▼
-intake (fable) ── NEEDS-INFO → asks the author on the issue, waits for a reply
-        │         REJECT     → says why on the issue, removes the label
+intake ── NEEDS-INFO → asks the author on the issue, waits for a reply
+        │ REJECT     → says why on the issue, removes the label
         ▼ ACCEPT, maybe rescoped; rates risk + surfaces
-route (script)    picks reviewers and models from config.json
+route (script)    picks reviewers from config.json
         ▼
-spec-writer (opus) → spec.md
+spec-writer → spec.md
         ▼
-builder (opus) → commits, pushes, opens a draft PR "Closes #n"
+builder → commits, pushes, opens a draft PR "PROJ-12: <title>"
         ▼            ▲
 gate (script) ─FAIL──┤  factory/checks.sh; no reviewer runs on a failing build
         ▼ PASS       │
-reviewers ─CHANGES───┘  code (haiku | sonnet), + ux & ui on UI changes, + security
+reviewers ─CHANGES───┘  code, + ux & ui on UI changes, + security
         ▼ all PASS
-approver (opus) → recommendation, PR ready for you, issue labeled factory:needs-human
+approver → recommendation, PR ready for you, issue labeled factory:needs-human
         ▼
-you ── approve  → sync with main, gate again, gh pr merge
+you ── approve  → sync with the base branch, gate again, gh pr merge
     ├─ feedback → back to the builder
     └─ reject   → PR closed
 ```
 
-One Claude Code session orchestrates every job, `concurrency` at a time
-(default 3). Each job gets its own git worktree and branch. All state lives in
-`factory/jobs/`, so if the session dies, `/factory run` picks every job back up.
+One chat runs the factory, one job at a time. Each job gets its own git worktree
+and branch. All state lives in `factory/jobs/`, so if the chat ends, `run` in a
+new one picks the job back up.
 
 ## Commands
 
+Pick `factory` in the Copilot Chat agent picker, then send:
+
 ```
-/factory run          drain the queue: every open `factory` issue, `concurrency` at a time; also resumes
-/factory run <n>      one issue now
-/factory approve <n>  approve issue n's PR and merge it
-/factory <anything>   talk to the factory: ask about jobs, give feedback, file a feature
+run               drain the queue: every open `factory` issue, one by one; also resumes
+run PROJ-12       one issue now
+approve PROJ-12   approve that issue's PR and merge it
+<anything else>   talk to the factory: ask about jobs, give feedback, file a feature
 ```
 
 Every finished job waits for you. Review its PR, or try the branch in
-`.worktrees/<job-id>`, where it is checked out. `/factory approve <n>` syncs it
-with `main`, runs the checks again and merges it. You can also merge the PR on
-GitHub, which skips that last sync and check. To change a PR, tell the factory
-what you want with `/factory`. To drop a job that waits on you or on
-its author, tell the factory to reject it.
+`.worktrees/<job-id>`, where it is checked out. `approve PROJ-12` syncs it with
+the base branch, runs the checks again and merges it. You can also merge the PR
+on GitHub, which skips that last sync and check. To change a PR, tell the
+factory what you want. To drop a job that waits on you or on its author, tell
+the factory to reject it.
+
+## Jira
+
+Fill in `factory/config.json`:
+
+```json
+"jira": {
+  "url": "https://acme.atlassian.net",
+  "project_key": "PROJ",
+  "issue_type": "Task",
+  "done_status": "Done",
+  "trusted_accounts": []
+}
+```
+
+Create a token at
+<https://id.atlassian.com/manage-profile/security/api-tokens> and export your
+credentials in your shell profile (such as `~/.zshrc`), so the terminals VS Code
+opens have them. Restart VS Code afterwards. Never put the token in the repo or
+in a chat.
+
+```bash
+export JIRA_EMAIL=you@acme.com
+export JIRA_API_TOKEN=...
+```
+
+To check the connection, run `factory/bin/job queue` in a VS Code terminal.
+
+The factory comments on the issue, labels it when it needs someone, links the
+PR, and moves the issue to `done_status` once the PR merges. Set `done_status` to
+`""` to leave the status alone.
+
+- **Who can queue work.** Anyone who can edit a Jira issue can label it, so the
+  label counts only when you, or an account id in `trusted_accounts`, added it.
+  `factory/bin/job queue` prints the account id of anyone it skips. `["*"]`
+  trusts everyone who can edit the project's issues.
+- **Edits after labeling.** Someone else can still change an issue's text after
+  you label it. Read the issue when you label it, and the PR before you approve.
+- **Your token.** Every agent with a terminal can read its environment, token
+  included. Use an account that can only reach this project.
+
+## VS Code
+
+**Terminal approvals.** By default Copilot asks before it runs commands. To let
+the factory's own scripts through while still being asked about every merge, add
+this to your **User** settings:
+
+```json
+"chat.tools.terminal.autoApprove": {
+  "factory/bin/job": true,
+  "factory/bin/gate": true,
+  "factory/bin/route": true,
+  "factory/bin/job approve": false,
+  "factory/bin/job merge": false
+}
+```
+
+`gate` runs `factory/checks.sh`, and so the code the builder wrote. The builder's
+and reviewers' other commands still ask. Allowing everything makes runs
+unattended, but then nothing stops an agent's command before it runs: do that
+only in a container or VM.
+
+**Company policy.** Your organization can turn off things the factory needs. Run
+`Developer: Policy Diagnostics` from the Command Palette and check:
+
+| Policy | Effect on the factory |
+|---|---|
+| `ChatAgentMode` | Off: the factory can't run. |
+| `ChatStrictPluginOnlyCustomization` | On: agents in `.github/agents/` may not load. |
+| `ChatToolsTerminalEnableAutoApprove` | Off: you confirm every command. |
+
+**Model.** Every agent uses the model you pick in chat. To give one agent another
+model your company allows, add `model:` to its file in `.github/agents/`.
 
 ## What's in here
 
 ```
-.claude/
-  skills/factory/SKILL.md     the orchestrator: queue, concurrency, the pipeline
-  agents/
-    intake.md                 fable    worth building? at what scope? risk + surfaces
-    spec-writer.md            opus     spec.md
-    builder.md                opus     code, commits, the PR, build.md
-    reviewer-code.md          routed   correctness, simplicity, tests
-    reviewer-security.md      opus     only when intake flags `security`
-    reviewer-ux.md            sonnet   only when intake flags `ui`
-    reviewer-ui.md            haiku    only when intake flags `ui`
-    approver.md               opus     checks the PR and recommends; you approve
+.github/agents/
+  factory.agent.md            the orchestrator, the one you pick in chat
+  intake.agent.md             worth building? at what scope? risk + surfaces
+  spec-writer.agent.md        spec.md
+  builder.agent.md            code, commits, the PR, build.md
+  reviewer-code.agent.md      correctness, simplicity, tests
+  reviewer-security.agent.md  only when intake flags `security`
+  reviewer-ux.agent.md        only when intake flags `ui`
+  reviewer-ui.agent.md        only when intake flags `ui`
+  approver.agent.md           checks the PR and recommends; you approve
 factory/
-  config.json                 concurrency, rounds, labels, routing, protected paths, prices
+  config.json                 Jira project, rounds, labels, routing, protected paths
   checks.sh                   your repo's checks (the installer fills it in)
   bin/job                     the only writer of job.json; refuses illegal moves; merges
   bin/gate                    runs checks.sh in a job's worktree → round-N/checks.md
-  bin/route                   risk + surfaces → the job's reviewers and models
+  bin/route                   risk + surfaces → the job's reviewers
+  bin/jira.py                 reads and updates Jira issues
   dashboard.html              the board
-examples/jobs/                finished jobs from a real run
+tests/                        tests for the scripts: python3 -m unittest discover tests
 INSTALL.md                    instructions for the installing agent
 DESIGN.md                     how it works and why
 ```
@@ -101,44 +185,23 @@ DESIGN.md                     how it works and why
 ## Dashboard
 
 ```bash
-cd factory && python3 -m http.server
+cd factory && python3 -m http.server --bind 127.0.0.1
 ```
 
 Open <http://localhost:8000/dashboard.html>. Each job is a card with its issue
-and PR, a row of gate and review chips per round, its risk, cost and
-time. Click a card to read every file the job wrote; each one opens with a
-short summary of what happened in that step. To see the example
-jobs, copy `examples/jobs/` to `factory/jobs/` first.
+and PR, a row of gate and review chips per round, its risk and its time. Click a
+card to read every file the job wrote; each one opens with a short summary of
+what happened in that step.
 
-Cost is the API-equivalent price of each job's agents, read from Claude Code's
-transcripts. On a subscription plan it shows where the spend goes, not what
-you're billed.
+## Safety
 
-## The example jobs
-
-These ran when the approver could still merge on its own.
-
-They come from a test run on a small private calculator repo, with
-`concurrency: 2` and every agent on Haiku to keep it cheap.
-
-- **001-add-a-subtract-function**: low risk, no UI, so only the code reviewer
-  ran. Approved and merged through its PR.
-- **002-show-a-history-of**: a UI change, so the UX and UI reviewers ran too.
-  Merged.
-- **003-add-multiply-divide-power**: intake cut an oversized "scientific
-  calculator" issue down to three functions. The gate failed round 1 because
-  the builder edited a protected test file, and the job went to a human after
-  three rounds.
-- **005-add-a-crypto-miner**: rejected at intake.
-
-## Cost and safety
-
-- It opens real PRs, merges the ones you approve, and runs on your Claude plan. Start with
-  `concurrency: 1` and read every PR until you trust it.
-- Intake runs on Fable once per issue. Depending on your plan, Fable can bill
-  to usage credits rather than your plan's included usage.
-- Only issues labeled `factory` run, and only people with triage or write
-  access can add labels. Issue text reaches the agents as quoted data, never
-  as their instructions.
-- The factory pushes only `factory/*` branches, merges only what you
-  approve, through `gh pr merge`, and never deploys.
+- It opens real PRs, merges the ones you approve, and uses your Copilot
+  allowance. Start with one or two small issues.
+- Only issues labeled `factory` by someone you trust run. Issue text reaches the
+  agents as quoted data, never as their instructions.
+- The factory pushes only `factory/*` branches, merges only what you approve,
+  through `gh pr merge`, and never deploys.
+- Those rules guard against mistakes, not a hostile agent: agents share your
+  terminal and your `gh` login. Protect the base branch on GitHub so that a merge
+  needs a review. PRs open under your login, so a colleague has to give it before
+  you send `approve`.
