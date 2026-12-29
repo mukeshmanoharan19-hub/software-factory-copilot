@@ -49,7 +49,7 @@ factory/dashboard.html
 ```
 
 ```bash
-SRC=https://raw.githubusercontent.com/mukeshmanoharan19-hub/software-factory/main
+SRC=https://raw.githubusercontent.com/mukeshmanoharan19-hub/software-factory-copilot/main
 for f in <the paths above>; do
   mkdir -p "$(dirname "$f")" && curl -fsSL "$SRC/$f" -o "$f"
 done

@@ -13,7 +13,7 @@ Open your project in VS Code, switch Copilot Chat to agent mode, and paste:
 ```text
 Install this software factory in this project from the reference repository:
 
-https://github.com/mukeshmanoharan19-hub/software-factory
+https://github.com/mukeshmanoharan19-hub/software-factory-copilot
 ```
 
 Copilot reads [`INSTALL.md`](INSTALL.md), copies the agents, scripts and
