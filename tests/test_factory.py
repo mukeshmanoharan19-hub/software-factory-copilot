@@ -3,7 +3,7 @@
 They run the real scripts in a throwaway repo, with a fake `gh`. The tests play
 the Copilot agents: they write the files the agents write, call the scripts the
 factory agent calls, and read and update a Jira that is only a dict, the way that
-agent does through the Atlassian MCP server. Nothing leaves the machine.
+agent does through the Jira MCP server. Nothing leaves the machine.
 """
 
 import itertools
@@ -356,6 +356,19 @@ class JiraIssues(Factory):
         self.jira.relabel(issue, "mallory", "", "factory")
         self.assertIn("skip\tPROJ-1", self.script("job", "queue"))
 
+    def test_a_server_that_leaves_out_the_creator(self):
+        for n, by in ((1, "op"), (2, "mallory")):
+            self.jira.add(n, labeled_by=by)
+        self.jira.add(3, created_with_label=True, creator="op")
+        for issue in self.jira.issues.values():
+            del issue["creator"]
+        queue = self.script("job", "queue")
+        self.assertIn("new\tPROJ-1", queue)
+        self.assertIn("skip\tPROJ-2\t-\t-\tMallory (mallory) added", queue)
+        self.assertIn("skip\tPROJ-3\t-\t-\tJira doesn't show who added", queue)
+        self.assertIn("doesn't show who", self.script("job", "create", "3", code=1))
+        self.script("job", "create", "1")
+
     def test_other_projects_and_missing_issues(self):
         self.assertIn("isn't an issue", self.script("job", "create", "OTHER-1", code=1))
         self.assertIn("read PROJ-9 from Jira first", self.script("job", "create", "PROJ-9", code=1))
@@ -623,7 +636,8 @@ class Agents(unittest.TestCase):
 
     def test_only_the_factory_agent_reaches_jira(self):
         for name, (front, _) in self.agents.items():
-            self.assertEqual("atlassian/*" in front["tools"], name == "factory", name)
+            for server in ("atlassian/*", "jira/*", "mcp-atlassian/*"):
+                self.assertEqual(server in front["tools"], name == "factory", name)
 
 
 class Update(unittest.TestCase):

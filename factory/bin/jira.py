@@ -1,7 +1,7 @@
 """What the factory knows about Jira. `factory/bin/job` is the only caller.
 
-Nothing here connects to Jira. The orchestrator does, through the Atlassian MCP
-server: it saves what it read as a JSON file and hands that to `job jira`, and it
+Nothing here connects to Jira. The orchestrator does, through the Jira MCP server
+set up in VS Code: it saves what it read as a JSON file and hands that to `job jira`, and it
 makes the updates `job` lists. The file holds:
 
   {"me": {"id": <account id>, "name": ...},       the connected Jira account
@@ -13,6 +13,9 @@ makes the updates `job` lists. The file holds:
 
 `queue` and `issues` are each optional. `label_changes` is the changelog's
 entries for the labels field, and is only needed for an issue without a job.
+`creator` may be left out, because some MCP servers don't return it. An issue whose
+changelog doesn't show who added the label then doesn't run.
+An `id` is the account id, or the user key or name on Jira Server and Data Center.
 """
 
 import json
@@ -95,9 +98,11 @@ class Jira:
         for i in data.get("issues", []):
             _check(i, "an issue in `issues`", key=str)
             key = self._own(i["key"])
-            _check(i, key, title=str, body=str, status=str, done=bool, labels=list, creator=dict,
-                   reporter=dict, comments=list)
-            _account(i["creator"], f"{key} creator")
+            _check(i, key, title=str, body=str, status=str, done=bool, labels=list, reporter=dict,
+                   comments=list)
+            if "creator" in i:
+                _check(i, key, creator=dict)
+                _account(i["creator"], f"{key} creator")
             _account(i["reporter"], f"{key} reporter")
             for c in i["comments"]:
                 _check(c, f"a comment of {key}", by=dict, created=str, body=str)
@@ -158,7 +163,7 @@ class Jira:
             raise Refused(f"read {key} from Jira first, and save it with `factory/bin/job jira`")
         return {
             "key": key, "title": i["title"], "body": i["body"], "author": i["reporter"]["name"],
-            "trusted": {i["creator"]["id"], i["reporter"]["id"], i["me"]},
+            "trusted": {i.get("creator", i["reporter"])["id"], i["reporter"]["id"], i["me"]},
             "labels": set(i["labels"]), "open": not i["done"], "status": i["status"],
             "url": f"{self.url}/browse/{key}",
             "comments": [self._comment(c, i["me"]) for c in sorted(i["comments"], key=lambda c: c["created"])],
@@ -189,10 +194,13 @@ class Jira:
         if i is None or "label_changes" not in i:
             raise Refused(f"read {key} and its changelog from Jira first, and save it with its "
                           "`label_changes` with `factory/bin/job jira`")
-        who = i["creator"]
+        who = i.get("creator")
         for c in sorted(i["label_changes"], key=lambda c: c["created"]):
             if self.queue in _labels(c["to"]) and self.queue not in _labels(c["from"]):
                 who = c["by"]
+        if who is None:
+            return (f"Jira doesn't show who added the {self.queue} label: "
+                    "remove it and add it again yourself")
         if self._allowed(who["id"], i["me"]):
             return None
         return f"{who['name']} ({who['id']}) added the {self.queue} label and isn't in jira.trusted_accounts"

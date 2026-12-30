@@ -141,8 +141,8 @@ issue by itself, so when `job` sees the merge it lists a comment and a status
 move for the issue. The job is `merged` even before those are made, because the
 code already is.
 
-**Jira is reached through MCP only.** That way there is no API token to create,
-store or leak: you sign in once in VS Code. Scripts can't use an MCP server, so the
+**Jira is reached through MCP only.** The factory uses the server you already have in
+VS Code, whatever its name and sign-in, and never handles its credentials. Scripts can't use an MCP server, so the
 orchestrator does it for them. It saves what it read as a file that `jira.py`
 checks, and `job` lists each update in `job.json` until the orchestrator confirms
 it. `job` still makes every decision: what may run, and what to post. It refuses
@@ -153,7 +153,8 @@ Jira steps cost tokens.
 
 **A Jira label isn't proof of trust.** Anyone who can edit an issue can label it.
 So the orchestrator reads the issue's changelog and `job` runs it only when the operator or
-an account in `trusted_accounts` added the label. The marker on the factory's own
+an account in `trusted_accounts` added the label. If the server doesn't say who created an
+issue and the changelog doesn't show who labeled it, the issue doesn't run. The marker on the factory's own
 comments is plain text anyone can type, so it counts only from those accounts too.
 
 ## Guardrails
@@ -164,7 +165,7 @@ comments is plain text anyone can type, so it counts only from those accounts to
   prompt. Intake, which judges it, has no terminal. The orchestrator copies it
   from Jira and does have one, so it is told to treat the text as data and to
   save it with its editing tool, never through the shell.
-- The factory holds no Jira credentials. VS Code keeps the sign-in, and only the
+- The factory holds no Jira credentials. The MCP server has them, and only the
   orchestrator has the Jira tools.
 - Agents are told to push only `factory/*` branches and never to run the factory's
   scripts. Only `factory/bin/job` merges, after you approve, through

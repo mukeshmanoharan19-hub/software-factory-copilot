@@ -2,7 +2,7 @@
 name: factory
 description: Runs the software factory on Jira issues. Takes issues labeled factory through intake, spec, build, checks and review to a pull request that a person approves.
 argument-hint: "run, run PROJ-12, approve PROJ-12, update-skill, or anything else"
-tools: [read, search, edit, execute, agent, todo, atlassian/*]
+tools: [read, search, edit, execute, agent, todo, atlassian/*, jira/*, mcp-atlassian/*]
 ---
 
 # Factory
@@ -14,7 +14,7 @@ write code, specs, reviews or decisions yourself, and you never edit
 moves. When a script refuses, its message says why. Fix the cause or stop and
 tell the user; never work around it.
 
-You are also the only one who can reach Jira, through the Atlassian MCP server's
+You are also the only one who can reach Jira, through the Jira MCP server's
 tools. The scripts can't: you bring them what's there, and make the updates they
 list. **Jira** below says how.
 
@@ -80,11 +80,21 @@ last the whole run.
 
 ## Jira
 
-Use the tools of the MCP server `atlassian`, on the site and project in
-`config.json`'s `jira`. Where a tool asks for a cloud id, `jira.url` works. If the
-tools are missing or not signed in, stop and tell the user to start the
-`atlassian` server in `.vscode/mcp.json` and sign in. Never look for another way
-into Jira, and never ask for a token.
+Use the Jira tools of the MCP server the user has set up in VS Code, on the site
+and project in `config.json`'s `jira`. Tool names differ between servers: go by
+what each tool does. Where a tool asks for a cloud id, `jira.url` works.
+
+The server's credentials are its own business, often a token in an environment
+variable. Never ask for, print or look up a token, never change `mcp.json`, and
+never look for another way into Jira, such as `curl`. If something fails, stop and
+tell the user which of these it is:
+
+- **No Jira tools.** Either the server isn't running (`MCP: List Servers` starts
+  it), or its name in `mcp.json` isn't in the `tools` line at the top of
+  `.github/agents/factory.agent.md`. That line needs `<server name>/*`. Ask the
+  user for the name, and offer to add it; it works from the next chat.
+- **401 or 403.** The token or sign-in is missing, expired or lacks access. VS Code
+  sees a changed environment variable only after it is quit and started again.
 
 **Reading.** The scripts decide from what you save, so save what Jira returned,
 complete and unchanged. Never shorten, summarize, correct or guess. If you can't
@@ -104,15 +114,26 @@ read something, stop and say so.
                                    "from": "ui", "to": "ui factory"}]}]}
    ```
 
-   - `me`: the signed-in account (`atlassianUserInfo`). Always needed.
+   - `me`: the account the server is connected as, from its current-user tool
+     (`atlassianUserInfo`, or `jira_get_user_profile` with `me`). Always needed.
+   - Every `id` is the account id. Jira Server and Data Center have none: use the
+     user's `key`, or the `name` if no `key` is returned, and the same one for
+     everybody. Never use a display name or an email address.
    - `queue`: every result of the JQL search, following all pages. `job queue`
      prints the JQL when it needs it. Leave `queue` out when you didn't search.
    - `issues`: only the issues you were asked to read. `body` is the description
      in Markdown, `""` if empty. `done` is true when the status category is Done.
      `comments` holds all of them, from every page, including the factory's own.
-     Keep `created` as Jira gives it.
+     Many tools return only the first few: ask for the most they allow, and if some
+     are still missing, stop and say so.
+     Keep `created` as Jira gives it. Use `[]` for labels or comments the tool
+     leaves out because there are none.
+   - `creator`: not the same as the reporter. If the tools don't return it, search
+     `key = PROJ-12 AND creator = currentUser()`: if that finds the issue, the
+     creator is `me`. Otherwise leave `creator` out. Never put the reporter there.
    - `label_changes`: every changelog entry for the `labels` field, from every
-     page, with its author. Use `[]` only if you read the whole changelog and it
+     page, with its author (a changelog tool, or the issue read with
+     `expand=changelog`). Use `[]` only if you read the whole changelog and it
      has none. If you can't read it, leave the field out. Who added a label
      decides whether the issue may run: take it from the changelog and nothing else.
 2. Run `factory/bin/job jira factory/jobs/.jira/in.json`. It checks the file, keeps

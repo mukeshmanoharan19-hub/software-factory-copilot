@@ -6,8 +6,8 @@ it and refuses anything else. Side effects that belong to a transition (the
 worktree, the pull request, the merge) happen here too, so the orchestrator
 never improvises them. Pull requests are on GitHub, reached through `gh`.
 
-Issues are in Jira, which only the orchestrator can reach, through the Atlassian
-MCP server. It saves what it reads with `job jira`, and makes the updates a
+Issues are in Jira, which only the orchestrator can reach, through the Jira
+MCP server set up in VS Code. It saves what it reads with `job jira`, and makes the updates a
 transition calls for: `job` lists them, and moves the job no further until each
 is confirmed with `job updated`.
 

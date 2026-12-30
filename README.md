@@ -24,9 +24,8 @@ to your stack, and checks that `checks.sh` passes on your branch.
 You need:
 
 - VS Code with GitHub Copilot, agent mode, and custom agents with subagents.
-- A Jira Cloud project, connected to VS Code through
-  [Atlassian's MCP server](#jira). You sign in in the browser; there is no API
-  token to create. Jira Server and Data Center aren't supported.
+- A Jira project, connected to VS Code through [an MCP server](#jira). If you
+  already have one in `mcp.json`, the factory uses it as it is.
 - The code on GitHub, and an authenticated [`gh`](https://cli.github.com/) that
   can push to it.
 - `python3` 3.10 or later.
@@ -112,8 +111,25 @@ chmod +x factory/bin/update && factory/bin/update
 
 ## Jira
 
-The `factory` agent reads and updates Jira through Atlassian's MCP server. Add it
-to `.vscode/mcp.json` under the name `atlassian`, which the agent looks for:
+The `factory` agent reads and updates Jira through the MCP server you have set up
+in VS Code.
+
+**You already have one.** Keep your `mcp.json` and your token as they are; the
+factory never reads either. Only the server's name matters: the agent can use
+servers named `atlassian`, `jira` or `mcp-atlassian`. If yours has another name,
+add `<server name>/*` to the `tools` line at the top of
+`.github/agents/factory.agent.md`. For a server named `company-jira`:
+
+```yaml
+tools: [read, search, edit, execute, agent, todo, company-jira/*]
+```
+
+The server has to be able to search with JQL, read an issue with its comments and
+changelog, say which account it is connected as, and create, comment on, label and
+move issues. A read-only server isn't enough.
+
+**You have none.** Add Atlassian's to `.vscode/mcp.json`, start it from that file,
+and sign in when the browser opens:
 
 ```json
 {
@@ -126,8 +142,7 @@ to `.vscode/mcp.json` under the name `atlassian`, which the agent looks for:
 }
 ```
 
-Start the server from that file and sign in when the browser opens. If your
-organization limits MCP servers in Copilot, it has to allow this one.
+If your organization limits MCP servers in Copilot, it has to allow the one you use.
 
 Then fill in `factory/config.json`:
 
@@ -158,8 +173,9 @@ PR, and moves the issue to `done_status` once the PR merges. Set `done_status` t
   agent hands them what it read, including who added a label, and makes the
   updates they list. They refuse incomplete or old data, but can't tell whether
   the agent copied it correctly.
-- **Your access.** The agent acts as you in Jira and can reach what your sign-in
-  allows. Copilot asks before it uses a tool that changes something, unless you
+- **Your access.** The agent acts in Jira as the account your server is connected
+  as, and can reach what that account can. With a shared service account, add your
+  own account id to `trusted_accounts`, or labels you add won't count. Copilot asks before it uses a tool that changes something, unless you
   allow it for good.
 
 ## VS Code

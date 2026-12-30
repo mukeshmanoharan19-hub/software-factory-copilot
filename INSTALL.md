@@ -18,8 +18,8 @@ Stop and tell the user if any of these fail:
   who can push to it.
 - Its default branch (`gh repo view --json defaultBranchRef`) exists on
   `origin`.
-- The user's issues are in Jira Cloud (`https://<site>.atlassian.net`). Jira
-  Server and Data Center aren't supported.
+- The user's issues are in Jira, at an `https` address, and VS Code reaches it
+  through an MCP server, or can (step 2).
 - `python3 --version` is 3.10 or later. The scripts use only the standard
   library.
 - None of the files in step 1 already exist. If one does, show the user the
@@ -91,7 +91,7 @@ worktree as its working directory. It must be non-interactive, must not rewrite 
   Add a path only when no job should ever change it. They are fnmatch
   patterns, so `*` also matches `/`.
 - `ports`: move `base` if the project already uses ports 5100–5199.
-- `jira`: ask the user for `url` (`https://<site>.atlassian.net`),
+- `jira`: ask the user for `url` (e.g. `https://<site>.atlassian.net`),
   `project_key`, an `issue_type` the project has, and the `done_status` a merged
   issue moves to (`""` leaves the status alone). Ask who besides the user may
   queue work and put their account ids in `trusted_accounts`; don't use `"*"`
@@ -99,24 +99,28 @@ worktree as its working directory. It must be non-interactive, must not rewrite 
 - Leave `concurrency`, `max_rounds`, `routing` and `surface_reviewers` as they
   are unless the user asks.
 
-**`.vscode/mcp.json`.** The `factory` agent reaches Jira through Atlassian's MCP
-server, which must be named `atlassian`. If the file has no such server, add it
-and keep the others:
+**The Jira MCP server.** The `factory` agent uses the Jira connection the user
+already has in VS Code. Look for it in `.vscode/mcp.json` or `.mcp.json`, or ask:
+it can also be in their user configuration (`MCP: Open User Configuration`).
 
-```json
-{
-  "servers": {
-    "atlassian": {
-      "type": "http",
-      "url": "https://mcp.atlassian.com/v2/mcp"
+- **They have one**, under any name and with any sign-in, such as a token in an
+  environment variable: leave `mcp.json` as it is. Make sure the `tools` line of
+  `.github/agents/factory.agent.md` has `<server name>/*`, with the name exactly as
+  in that file. `atlassian`, `jira` and `mcp-atlassian` are there already; add any
+  other. Never ask for the token, print it or write it to a file.
+- **They have none**: add Atlassian's to `.vscode/mcp.json`, keeping the other
+  servers. The user starts it from that file and signs in in the browser:
+
+  ```json
+  {
+    "servers": {
+      "atlassian": {
+        "type": "http",
+        "url": "https://mcp.atlassian.com/v2/mcp"
+      }
     }
   }
-}
-```
-
-The user starts it from that file and signs in in the browser. No API token is
-needed: never ask for one. If they already have this server under another name,
-ask whether to rename it.
+  ```
 
 **Agents.** The checklists are general on purpose. Tailor them to the stack
 without changing their structure, file names, frontmatter, first-line formats or
@@ -156,8 +160,8 @@ Each job works in its own git worktree, a full checkout of the repo at
 `.worktrees/<job-id>` (gitignored). A tool run from the repo root that doesn't
 read `.gitignore` sees those copies too; exclude `.worktrees/` in its config.
 
-The `factory` agent reaches Jira through the `atlassian` MCP server in
-`.vscode/mcp.json`. Start it and sign in before a run.
+The `factory` agent reaches Jira through the `<server name>` MCP server set up in VS
+Code. Start it before a run.
 ```
 
 **`.gitignore`.** Append these lines, skipping any it already has:
@@ -180,8 +184,8 @@ are part of the project and get committed, so ignore only these paths.
    script (not the project) or tell the user what's broken.
 2. `factory/bin/job queue` stops with `search Jira first` and a JQL query that
    names the user's project. Any other message is a mistake in `config.json`. If
-   you have the `atlassian` tools, run that query with them and check that it
-   works; otherwise tell the user to start the server and sign in.
+   you have the Jira tools, run that query with them and check that it
+   works; otherwise tell the user to start the server.
 3. Each file in `.github/agents/` has only these frontmatter keys: `name`,
    `description`, `tools`, `user-invocable`, and `argument-hint` on the factory
    agent (plus `model` if the user asked for one).
