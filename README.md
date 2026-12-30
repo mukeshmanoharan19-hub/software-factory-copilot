@@ -24,7 +24,9 @@ to your stack, and checks that `checks.sh` passes on your branch.
 You need:
 
 - VS Code with GitHub Copilot, agent mode, and custom agents with subagents.
-- A Jira Cloud project. Jira Server and Data Center aren't supported.
+- A Jira Cloud project, connected to VS Code through
+  [Atlassian's MCP server](#jira). You sign in in the browser; there is no API
+  token to create. Jira Server and Data Center aren't supported.
 - The code on GitHub, and an authenticated [`gh`](https://cli.github.com/) that
   can push to it.
 - `python3` 3.10 or later.
@@ -110,7 +112,24 @@ chmod +x factory/bin/update && factory/bin/update
 
 ## Jira
 
-Fill in `factory/config.json`:
+The `factory` agent reads and updates Jira through Atlassian's MCP server. Add it
+to `.vscode/mcp.json` under the name `atlassian`, which the agent looks for:
+
+```json
+{
+  "servers": {
+    "atlassian": {
+      "type": "http",
+      "url": "https://mcp.atlassian.com/v2/mcp"
+    }
+  }
+}
+```
+
+Start the server from that file and sign in when the browser opens. If your
+organization limits MCP servers in Copilot, it has to allow this one.
+
+Then fill in `factory/config.json`:
 
 ```json
 "jira": {
@@ -122,21 +141,8 @@ Fill in `factory/config.json`:
 }
 ```
 
-Create a token at
-<https://id.atlassian.com/manage-profile/security/api-tokens>. Copy
-`.env.example` to `.env` in the project's root and fill in your credentials:
-
-```bash
-JIRA_EMAIL=you@acme.com
-JIRA_API_TOKEN=...
-```
-
-`.env` is gitignored: never commit it, and never paste the token in a chat. The
-factory reads only these two keys from it, and expects every line to be a
-comment or a single-line `KEY=value`. You can export the variables in your shell
-profile instead; exported values win over `.env`.
-
-To check the connection, run `factory/bin/job queue` in a VS Code terminal.
+To check the connection, ask the `factory` agent "what needs me?". It searches
+your project's issues.
 
 The factory comments on the issue, labels it when it needs someone, links the
 PR, and moves the issue to `done_status` once the PR merges. Set `done_status` to
@@ -144,12 +150,17 @@ PR, and moves the issue to `done_status` once the PR merges. Set `done_status` t
 
 - **Who can queue work.** Anyone who can edit a Jira issue can label it, so the
   label counts only when you, or an account id in `trusted_accounts`, added it.
-  `factory/bin/job queue` prints the account id of anyone it skips. `["*"]`
+  The factory tells you the account id of anyone it skips. `["*"]`
   trusts everyone who can edit the project's issues.
 - **Edits after labeling.** Someone else can still change an issue's text after
   you label it. Read the issue when you label it, and the PR before you approve.
-- **Your token.** Every agent with a terminal can read `.env` and its
-  environment, token included. Use an account that can only reach this project.
+- **An agent does the copying.** Scripts can't use an MCP server, so the `factory`
+  agent hands them what it read, including who added a label, and makes the
+  updates they list. They refuse incomplete or old data, but can't tell whether
+  the agent copied it correctly.
+- **Your access.** The agent acts as you in Jira and can reach what your sign-in
+  allows. Copilot asks before it uses a tool that changes something, unless you
+  allow it for good.
 
 ## VS Code
 
@@ -223,11 +234,10 @@ factory/
   bin/gate                    runs checks.sh in a job's worktree → round-N/checks.md
   bin/route                   risk + surfaces → the job's reviewers
   bin/update                  merges the latest factory into your project
-  bin/jira.py                 reads and updates Jira issues
+  bin/jira.py                 checks what the factory agent read from Jira
   bin/usage.py                reads token counts from Copilot's logs
   dashboard.html              the board
 tests/                        tests for the scripts: python3 -m unittest discover tests
-.env.example                  the Jira credentials to put in .env
 INSTALL.md                    instructions for the installing agent
 DESIGN.md                     how it works and why
 ```

@@ -2,17 +2,23 @@
 """The only writer of factory/jobs/<job-id>/job.json.
 
 Every stage change goes through `advance`, which checks the files that justify
-it and refuses anything else. Side effects that belong to a transition (Jira
-labels and comments, the worktree, the pull request, the merge) happen here too,
-so the orchestrator never improvises them. Issues are in Jira, reached through
-jira.py; pull requests are on GitHub, reached through `gh`.
+it and refuses anything else. Side effects that belong to a transition (the
+worktree, the pull request, the merge) happen here too, so the orchestrator
+never improvises them. Pull requests are on GitHub, reached through `gh`.
+
+Issues are in Jira, which only the orchestrator can reach, through the Atlassian
+MCP server. It saves what it reads with `job jira`, and makes the updates a
+transition calls for: `job` lists them, and moves the job no further until each
+is confirmed with `job updated`.
 
 Usage:
+  job jira <file>                take in what you read from Jira (format: factory/bin/jira.py)
   job queue                      what a run should do with each labeled Jira issue
-  job new <title>                file an issue labeled `factory`, body on stdin; prints its key
+  job updates [<job>...]         the Jira updates still to make
+  job updated <job> <n>          you made Jira update <n>
   job create <issue>             new job for an open `factory` issue; prints the job id
   job advance <job> <stage>      move a job to <stage>, or refuse
-  job answer <job>               post your answer (stdin) to a needs-info question on the issue
+  job answer <job>               your answer (stdin) to a needs-info question, for the issue
   job approve <job>              you approved it: needs-human → merging, then merge
   job merge <job>                resume an approved merge: sync with the base branch, gate, merge the PR
   job feedback <job>             needs-human → build, with your feedback (stdin) as feedback-<k>.md
@@ -35,7 +41,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True  # keep __pycache__ out of the user's checkout
 import usage
-from jira import Jira, Refused, order
+from jira import MARKER, Jira, Refused, clip, order
 
 REPO = Path(__file__).resolve().parents[2]
 FACTORY = REPO / "factory"
@@ -105,7 +111,7 @@ _jira = None
 def jira():
     global _jira
     if _jira is None:
-        _jira = Jira(CONFIG)
+        _jira = Jira(CONFIG, JOBS / ".jira")
     return _jira
 
 
@@ -261,7 +267,7 @@ def write_issue_md(job):
             who = "factory" if c["factory"] else c["author"]
             lines += ["", f"### {who}, {c['created']}", "", quote(c["body"])]
     (job_dir(job["id"]) / "issue.md").write_text("\n".join(lines) + "\n")
-    return issue
+    jira().forget(job["issue"])
 
 
 def replied_since_question(issue):
@@ -275,12 +281,39 @@ def replied_since_question(issue):
     return replied
 
 
-def comment_issue(job, body):
-    jira().comment(job["issue"], body)
+# ---- Jira updates, for the orchestrator to make ----------------------------
+#
+# job["updates"] lists them in order. job["updates_made"] counts the confirmed
+# ones, so an update keeps its number and can't be confirmed twice.
+
+
+def update_issue(job, **update):
+    job.setdefault("updates", []).append(update)
+
+
+def comment_issue(job, body, factory=True):
+    update_issue(job, comment=clip(f"{MARKER}\n\n{body}" if factory else body))
 
 
 def label_issue(job, add=(), remove=()):
-    jira().label(job["issue"], add=add, remove=remove)
+    update_issue(job, add=list(add), remove=list(remove))
+
+
+def print_updates(job):
+    updates = job.get("updates")
+    if not updates:
+        return
+    key = job["issue"]
+    print(f"\nJira updates to make for {key}, in this order. Confirm each one as soon as it's made:")
+    for n, u in enumerate(updates, start=job.get("updates_made", 0) + 1):
+        if "comment" in u:
+            print(f"\n[{n}] add a comment to {key}, in Markdown, exactly:\n<<<<<<\n{u['comment']}\n>>>>>>")
+        elif "status" in u:
+            print(f"\n[{n}] move {key} to status {u['status']!r}, unless it's there already")
+        else:
+            changes = [f"{verb} {', '.join(u[verb])}" for verb in ("add", "remove") if u[verb]]
+            print(f"\n[{n}] labels of {key}: {'; '.join(changes)}; keep every other label")
+        print(f"    then: factory/bin/job updated {job['id']} {n}")
 
 
 def comment_pr(job, body):
@@ -363,10 +396,10 @@ def advance(job, stage):
         require(job["pr"] and pr_state(job) == "MERGED", "the PR isn't merged")
         if old == "needs-human":
             label_issue(job, remove=[LABELS["needs_human"]])
-        try:
-            jira().finish(job["issue"], job["pr_url"])
-        except Refused as e:  # the merge already happened; the issue is a follow-up
-            print(f"job: {job['id']} merged, but {job['issue']} wasn't updated: {e}", file=sys.stderr)
+        # Jira doesn't see the merge.
+        comment_issue(job, f"### Factory: merged\n\n{job['pr_url']}")
+        if CONFIG["jira"].get("done_status"):
+            update_issue(job, status=CONFIG["jira"]["done_status"])
 
     elif stage == "rejected" and old in WAITING:
         require((d / "rejection.md").exists(), "use `job reject` to reject a waiting job")
@@ -398,10 +431,10 @@ def advance(job, stage):
 
     elif old == "needs-info":
         require_slot(job["id"])
+        write_issue_md(job)
         k = len(list(d.glob("intake-*.md"))) + 1
         (d / "intake.md").rename(d / f"intake-{k}.md")
         job["intake"] = None
-        write_issue_md(job)
         label_issue(job, remove=[LABELS["needs_info"]])
 
     elif old == "spec":
@@ -496,7 +529,7 @@ def advance(job, stage):
             if gh_json("pr", "view", str(job["pr"]), "--json", "isDraft")["isDraft"]:
                 gh("pr", "ready", str(job["pr"]))
             comment_pr(job, body)
-            jira().pr_opened(job["issue"], job["pr_url"])
+            comment_issue(job, f"### Factory: needs a human\n\nThe pull request is ready to review: {job['pr_url']}")
         else:
             comment_issue(job, body)
         label_issue(job, add=[LABELS["needs_human"]])
@@ -518,10 +551,28 @@ def slugify(title):
     return "-".join(words) or "issue"
 
 
-def cmd_new(title, body):
-    if not title.strip() or not body.strip():
-        die("give a title, and the feature on stdin")
-    print(jira().create(title.strip(), body.strip()))
+def cmd_jira(name):
+    path = Path(name).resolve()
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError) as e:
+        die(f"can't read {name}: {e}")
+    keys = jira().save(data)
+    if JOBS.resolve() in path.parents:
+        path.unlink()  # it was only the way in
+    saved = ([f"a queue of {len(data['queue'])}"] if "queue" in data else []) + keys
+    print(f"saved {', '.join(saved) or 'nothing'}")
+
+
+def cmd_updated(job, n):
+    made = job.get("updates_made", 0)
+    require(job.get("updates"), f"{job['id']} has no Jira updates to make")
+    require(n == str(made + 1), f"the next Jira update of {job['id']} is {made + 1}, not {n}")
+    job["updates"].pop(0)
+    job["updates_made"] = made + 1
+    jira().forget(job["issue"])  # what was read before the update is out of date
+    save(job)
+    print(f"{job['id']}: {len(job['updates'])} Jira updates left")
 
 
 def cmd_answer(job, text):
@@ -529,8 +580,9 @@ def cmd_answer(job, text):
         die(f"{job['id']} is in {job['stage']}, not needs-info")
     if not text.strip():
         die("no answer on stdin")
-    jira().comment(job["issue"], text.strip(), factory=False)
-    print(f"{job['id']}: answered on {job['issue']}")
+    comment_issue(job, text.strip(), factory=False)
+    save(job)
+    print(f"{job['id']}: answer ready for {job['issue']}")
 
 
 def cmd_create(arg):
@@ -563,6 +615,7 @@ def cmd_create(arg):
         "worktree": str(REPO / ".worktrees" / job_id),
         "stage": "intake", "round": 0, "round_limit": CONFIG["max_rounds"],
         "intake": None, "agents": None, "gate": None, "reviews": {}, "tokens": None,
+        "updates": [], "updates_made": 0,
         "started": now(), "ended": None,
     }
     write_issue_md(job)
@@ -572,7 +625,8 @@ def cmd_create(arg):
 
 def cmd_queue():
     """Rows in the order to start them. `resume` and `new` rows fit in the
-    concurrency slots; the rest show as `hold` until a running job finishes."""
+    concurrency slots; the rest show as `hold` until a running job finishes. A
+    `fetch` row would fit too, but its issue has to be read from Jira first."""
     every = all_jobs()
     refresh_tokens(every)
     # A job is done once its PR is merged on GitHub.
@@ -587,13 +641,18 @@ def cmd_queue():
         n = issue["key"]
         j = jobs.get(n)
         if not j:
-            refusal = jira().refusal(n)
-            if refusal:
+            if not jira().has(n, label_changes=True):
+                new_rows.append(("fetch", n, "-", "-", "save the issue with its label_changes"))
+            elif refusal := jira().refusal(n):
                 other_rows.append(("skip", n, "-", "-", refusal))
             else:
                 new_rows.append(("new", n, "-", "-", issue["title"]))
         elif j["stage"] == "needs-info":
-            if replied_since_question(jira().fetch(n)):
+            if j.get("updates"):  # the question or the user's answer isn't on the issue yet
+                other_rows.append(("wait", n, j["id"], j["stage"], "make its Jira updates first"))
+            elif not jira().has(n):
+                replied_rows.append(("fetch", n, j["id"], j["stage"], "save the issue with its comments"))
+            elif replied_since_question(jira().fetch(n)):
                 replied_rows.append(("resume", n, j["id"], j["stage"], "author replied"))
             else:
                 other_rows.append(("wait", n, j["id"], j["stage"], "waiting for the author"))
@@ -611,7 +670,10 @@ def cmd_queue():
             other_rows.append(("skip", n, j["id"], j["stage"], f"issue is closed or no longer labeled {LABELS['queue']}"))
     # Jobs already in a running stage hold a slot whether or not an agent is on them.
     slots = CONCURRENCY - len(running(every))
-    rows = list(running_rows)
+    rows = [("update", j["issue"], j["id"], j["stage"],
+             f"{len(j['updates'])} Jira updates to make: factory/bin/job updates {j['id']}")
+            for j in every if j.get("updates")]
+    rows += running_rows
     for row in replied_rows + new_rows:
         if slots > 0:
             rows.append(row)
@@ -762,22 +824,41 @@ def main(argv):
             cmd_queue()
         elif cmd == "create" and len(args) == 1:
             cmd_create(args[0])
-        elif cmd == "new" and len(args) == 1:
-            cmd_new(args[0], sys.stdin.read())
+        elif cmd == "jira" and len(args) == 1:
+            cmd_jira(args[0])
+        elif cmd == "updates":
+            for job in [resolve(a) for a in args] if args else all_jobs():
+                print_updates(job)
+        elif cmd == "updated" and len(args) == 2:
+            cmd_updated(resolve(args[0]), args[1])
         elif cmd == "answer" and len(args) == 1:
-            cmd_answer(resolve(args[0]), sys.stdin.read())
+            job = resolve(args[0])
+            cmd_answer(job, sys.stdin.read())
+            print_updates(job)
         elif cmd == "advance" and len(args) == 2:
-            job = advance(sync(resolve(args[0])), args[1])
+            job = resolve(args[0])
+            require(not job.get("updates") or args[1] == "merged",
+                    f"{job['id']} has Jira updates to make first: factory/bin/job updates {job['id']}")
+            job = advance(sync(job), args[1])
             save(sync(job))
             print(f"{job['id']}: {job['stage']} (round {job['round']})")
+            print_updates(job)
         elif cmd == "approve" and len(args) == 1:
-            cmd_approve(resolve(args[0]))
+            job = resolve(args[0])
+            cmd_approve(job)
+            print_updates(job)
         elif cmd == "merge" and len(args) == 1:
-            cmd_merge(resolve(args[0]))
+            job = resolve(args[0])
+            cmd_merge(job)
+            print_updates(job)
         elif cmd == "feedback" and len(args) == 1:
-            cmd_feedback(resolve(args[0]), sys.stdin.read())
+            job = resolve(args[0])
+            cmd_feedback(job, sys.stdin.read())
+            print_updates(job)
         elif cmd == "reject" and len(args) == 1:
-            cmd_reject(resolve(args[0]), sys.stdin.read())
+            job = resolve(args[0])
+            cmd_reject(job, sys.stdin.read())
+            print_updates(job)
         elif cmd == "agents" and len(args) == 2:
             cmd_agents(sync(resolve(args[0])), args[1])
         elif cmd == "sync" and len(args) == 1:

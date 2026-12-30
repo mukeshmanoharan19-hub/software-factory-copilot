@@ -1,28 +1,28 @@
-"""Jira Cloud, where the factory's issues live. `factory/bin/job` is the only caller.
+"""What the factory knows about Jira. `factory/bin/job` is the only caller.
 
-`Jira.fetch` returns an issue as:
+Nothing here connects to Jira. The orchestrator does, through the Atlassian MCP
+server: it saves what it read as a JSON file and hands that to `job jira`, and it
+makes the updates `job` lists. The file holds:
 
-  {key, title, body, author, trusted, labels, open, status, url,
-   comments: [{author, id, body, created, factory}]}
+  {"me": {"id": <account id>, "name": ...},       the connected Jira account
+   "queue": [{"key", "title"}, ...],              every issue the JQL search found
+   "issues": [{"key", "title", "body", "status", "done": bool, "labels": [...],
+               "creator": {"id", "name"}, "reporter": {"id", "name"},
+               "comments": [{"by": {"id", "name"}, "created", "body"}, ...],
+               "label_changes": [{"by": {"id", "name"}, "created", "from", "to"}, ...]}]}
 
-`trusted` holds the ids of the accounts whose comments agents may read, and
-`factory` marks comments the factory wrote. Credentials come from JIRA_EMAIL and
-JIRA_API_TOKEN in the environment or the project-root .env file.
+`queue` and `issues` are each optional. `label_changes` is the changelog's
+entries for the labels field, and is only needed for an issue without a job.
 """
 
-import base64
 import json
-import os
 import re
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
-from pathlib import Path
 
 MARKER = "(Posted by the software factory)"
-MAX_TEXT = 32000  # Jira rejects comments and descriptions over 32,767 characters
-JIRA_ENV_KEYS = {"JIRA_EMAIL", "JIRA_API_TOKEN"}
+MAX_TEXT = 32000  # Jira rejects comments over 32,767 characters
+FRESH = 600  # seconds that something read from Jira counts as current
 
 
 class Refused(Exception):
@@ -34,107 +34,42 @@ def order(key):
     return int(key.split("-")[-1])
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """urllib would resend the Authorization header to wherever a redirect points."""
-
-    def redirect_request(self, *args, **kwargs):
-        return None
+def clip(text):
+    return text if len(text) <= MAX_TEXT else text[:MAX_TEXT] + "\n\n(cut: too long for Jira)"
 
 
-def _load_project_env():
-    """Read only Jira credentials from this checkout's simple .env file."""
-    path = Path(__file__).resolve().parents[2] / ".env"
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except FileNotFoundError:
-        return
-    except OSError as e:
-        raise Refused(f"could not read project .env: {e}") from None
+def _check(data, where, **types):
+    if not isinstance(data, dict):
+        raise Refused(f"{where} isn't an object")
+    for name, kind in types.items():
+        if not isinstance(data.get(name), kind):
+            raise Refused(f"{where} needs `{name}` ({kind.__name__})")
 
-    for number, line in enumerate(lines, start=1):
-        entry = line.strip()
-        if not entry or entry.startswith("#"):
-            continue
-        if entry.startswith("export "):
-            entry = entry[7:].lstrip()
-        key, separator, value = entry.partition("=")
-        key = key.strip()
-        if not separator or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
-            raise Refused(f"invalid project .env entry on line {number}")
-        if key not in JIRA_ENV_KEYS or os.environ.get(key):
-            continue
-        value = value.strip()
-        if value[:1] in {"'", '"'}:
-            if len(value) < 2 or value[-1] != value[0]:
-                raise Refused(f"unclosed quote in project .env on line {number}")
-            value = value[1:-1]
-        os.environ[key] = value
+
+def _account(data, where):
+    _check(data, where, id=str, name=str)
+    if not data["id"].strip():
+        raise Refused(f"{where} has an empty `id`")
+
+
+def _labels(value):
+    return value.split() if isinstance(value, str) else list(value or [])
 
 
 class Jira:
-    """Jira Cloud's REST API v2, whose text fields are plain wiki-markup strings."""
-
-    def __init__(self, config):
-        _load_project_env()
+    def __init__(self, config, folder):
         self.queue = config["labels"]["queue"]
         self.config = config.get("jira") or {}
+        self.folder = folder
         self.project = self.config.get("project_key", "").upper()
         if not re.fullmatch(r"[A-Z][A-Z0-9_]+", self.project):
             raise Refused("set jira.project_key in factory/config.json, e.g. PROJ")
         self.url = self.config.get("url", "").rstrip("/")
         parts = urllib.parse.urlsplit(self.url)
-        local = parts.hostname in {"localhost", "127.0.0.1"}
-        if not parts.hostname or not (parts.scheme == "https" or (local and parts.scheme == "http")):
+        if parts.scheme != "https" or not parts.hostname:
             raise Refused("set jira.url in factory/config.json to an https URL, e.g. https://acme.atlassian.net")
-        self._opener = urllib.request.build_opener(_NoRedirect)
-        self._me = None
-
-    def _request(self, method, path, query=None, body=None):
-        email, token = os.environ.get("JIRA_EMAIL"), os.environ.get("JIRA_API_TOKEN")
-        if not email or not token:
-            raise Refused("set JIRA_EMAIL and JIRA_API_TOKEN in the project .env or environment to use Jira")
-        url = f"{self.url}/rest/api/2/{path}"
-        if query:
-            url += "?" + urllib.parse.urlencode(query)
-        req = urllib.request.Request(url, method=method, headers={
-            "Accept": "application/json", "Content-Type": "application/json",
-            "Authorization": "Basic " + base64.b64encode(f"{email}:{token}".encode()).decode(),
-        }, data=None if body is None else json.dumps(body).encode())
-        for attempt in range(3):
-            try:
-                with self._opener.open(req, timeout=30) as res:
-                    raw = res.read()
-                    return json.loads(raw) if raw.strip() else None
-            except urllib.error.HTTPError as e:
-                if e.code == 429 and attempt < 2:
-                    wait = e.headers.get("Retry-After", "")
-                    time.sleep(min(int(wait) if wait.isdigit() else 5, 60))
-                    continue
-                raise Refused(f"Jira {method} {path} failed: {self._error(e)}") from None
-            except (OSError, ValueError) as e:
-                raise Refused(f"Jira {method} {path} failed: {getattr(e, 'reason', e)}") from None
-
-    @staticmethod
-    def _error(e):
-        try:
-            data = json.loads(e.read())
-            detail = "; ".join([*data.get("errorMessages", []),
-                                *(f"{k}: {v}" for k, v in (data.get("errors") or {}).items())])
-        except (ValueError, AttributeError, TypeError):
-            detail = ""
-        if e.code == 401:
-            detail = detail or "check JIRA_EMAIL and JIRA_API_TOKEN"
-        return f"HTTP {e.code}" + (f": {detail}" if detail else "")
-
-    def _pages(self, path, items, query=None):
-        """Every item of a startAt/maxResults/total endpoint."""
-        found, start = [], 0
-        while True:
-            page = self._request("GET", path, {**(query or {}), "startAt": start, "maxResults": 100})
-            found += page[items]
-            start += len(page[items])
-            if not page[items] or start >= page["total"]:
-                return found
+        self.jql = (f'project = "{self.project}" AND labels = "{self.queue}" '
+                    "AND statusCategory != Done ORDER BY created ASC")
 
     def parse(self, arg):
         """PROJ-12, proj-12 or 12; None for anything else, other projects included."""
@@ -143,56 +78,103 @@ class Jira:
             return None
         return f"{self.project}-{int(m[2])}"
 
-    def me(self):
-        if self._me is None:
-            self._me = self._request("GET", "myself")["accountId"]
-        return self._me
+    # ---- What the orchestrator read ----
 
-    def _allowed(self, account):
-        """The operator and jira.trusted_accounts may queue work; "*" trusts everyone."""
-        trusted = self.config.get("trusted_accounts", [])
-        return "*" in trusted or account in trusted or account == self.me()
+    def save(self, data):
+        """Check and keep the contents of a `job jira` file. Returns the issues' keys."""
+        _check(data, "the file", me=dict)
+        _account(data["me"], "me")
+        if "queue" not in data and "issues" not in data:
+            raise Refused("the file has neither `queue` nor `issues`")
+        for name in ("queue", "issues"):
+            if not isinstance(data.get(name, []), list):
+                raise Refused(f"`{name}` isn't a list")
+        for i in data.get("queue", []):
+            _check(i, "an issue in `queue`", key=str, title=str)
+            self._own(i["key"])
+        for i in data.get("issues", []):
+            _check(i, "an issue in `issues`", key=str)
+            key = self._own(i["key"])
+            _check(i, key, title=str, body=str, status=str, done=bool, labels=list, creator=dict,
+                   reporter=dict, comments=list)
+            _account(i["creator"], f"{key} creator")
+            _account(i["reporter"], f"{key} reporter")
+            for c in i["comments"]:
+                _check(c, f"a comment of {key}", by=dict, created=str, body=str)
+                _account(c["by"], f"the author of a comment of {key}")
+            if "label_changes" in i:
+                _check(i, key, label_changes=list)
+                for c in i["label_changes"]:
+                    _check(c, f"a label change of {key}", by=dict, created=str)
+                    _account(c["by"], f"the author of a label change of {key}")
+                    if "from" not in c or "to" not in c:
+                        raise Refused(f"a label change of {key} needs `from` and `to`")
+        if "queue" in data:
+            self._write("queue", data["queue"])
+        for i in data.get("issues", []):
+            self._write(i["key"], i | {"me": data["me"]["id"]})
+        return [i["key"] for i in data.get("issues", [])]
 
-    def fetch(self, key):
-        i = self._request("GET", f"issue/{key}",
-                          {"fields": "summary,description,reporter,creator,labels,status"})
-        if i["key"] != key:
-            raise Refused(f"{key} was moved to {i['key']}")
-        f = i["fields"]
-        creator, reporter = f.get("creator") or {}, f.get("reporter") or {}
-        author = reporter or creator
-        comments = self._pages(f"issue/{key}/comment", "comments", {"orderBy": "created"})
-        return {
-            "key": key, "title": f["summary"], "body": f.get("description") or "",
-            "author": author.get("displayName", "unknown"),
-            "trusted": {a["accountId"] for a in (creator, reporter) if a.get("accountId")} | {self.me()},
-            "labels": set(f.get("labels") or []),
-            "open": f["status"]["statusCategory"]["key"] != "done", "status": f["status"]["name"],
-            "url": f"{self.url}/browse/{key}",
-            "comments": [self._comment(c) for c in comments],
-        }
+    def _own(self, key):
+        if self.parse(key) != key:
+            raise Refused(f"{key!r} isn't an issue in Jira project {self.project}")
+        return key
 
-    def _comment(self, c):
-        author, body = c.get("author") or {}, c.get("body") or ""
-        # The marker is visible text anyone can type, so it counts only from a trusted account.
-        factory = body.startswith(MARKER) and self._allowed(author.get("accountId"))
-        return {"author": author.get("displayName", "unknown"), "id": author.get("accountId"),
-                "body": body.removeprefix(MARKER) if factory else body,
-                "created": c["created"], "factory": factory}
+    def _write(self, name, data):
+        self.folder.mkdir(parents=True, exist_ok=True)
+        tmp = self.folder / f"{name}.tmp"
+        tmp.write_text(json.dumps(data, indent=2) + "\n")
+        tmp.replace(self.folder / f"{name}.json")
+
+    def _read(self, name):
+        path = self.folder / f"{name}.json"
+        try:
+            if time.time() - path.stat().st_mtime <= FRESH:
+                return json.loads(path.read_text())
+        except FileNotFoundError:
+            pass
+        return None
+
+    def forget(self, key):
+        """Drop the saved issue: it was used, or an update has changed it."""
+        (self.folder / f"{key}.json").unlink(missing_ok=True)
 
     def list_open(self):
-        jql = (f'project = "{self.project}" AND labels = "{self.queue}" '
-               "AND statusCategory != Done ORDER BY created ASC")
-        found, token = [], None
-        while True:
-            query = {"jql": jql, "fields": "summary", "maxResults": 100}
-            if token:
-                query["nextPageToken"] = token
-            page = self._request("GET", "search/jql", query)
-            found += [{"key": i["key"], "title": i["fields"]["summary"]} for i in page["issues"]]
-            token = page.get("nextPageToken")
-            if not token:
-                return found
+        found = self._read("queue")
+        if found is None:
+            raise Refused("search Jira first, and save every result as `queue` with "
+                          f"`factory/bin/job jira`. JQL: {self.jql}")
+        return found
+
+    def has(self, key, label_changes=False):
+        i = self._read(key)
+        return i is not None and (not label_changes or "label_changes" in i)
+
+    def fetch(self, key):
+        """The saved issue. `trusted` holds the ids of the accounts whose comments
+        agents may read, and `factory` marks comments the factory wrote."""
+        i = self._read(key)
+        if i is None:
+            raise Refused(f"read {key} from Jira first, and save it with `factory/bin/job jira`")
+        return {
+            "key": key, "title": i["title"], "body": i["body"], "author": i["reporter"]["name"],
+            "trusted": {i["creator"]["id"], i["reporter"]["id"], i["me"]},
+            "labels": set(i["labels"]), "open": not i["done"], "status": i["status"],
+            "url": f"{self.url}/browse/{key}",
+            "comments": [self._comment(c, i["me"]) for c in sorted(i["comments"], key=lambda c: c["created"])],
+        }
+
+    def _allowed(self, account, me):
+        """The operator and jira.trusted_accounts may queue work; "*" trusts everyone."""
+        trusted = self.config.get("trusted_accounts", [])
+        return "*" in trusted or account in trusted or account == me
+
+    def _comment(self, c, me):
+        # The marker is visible text anyone can type, so it counts only from a trusted account.
+        body = c["body"].lstrip()
+        factory = body.startswith(MARKER) and self._allowed(c["by"]["id"], me)
+        return {"author": c["by"]["name"], "id": c["by"]["id"], "created": c["created"],
+                "body": body.removeprefix(MARKER) if factory else c["body"], "factory": factory}
 
     def refusal(self, key):
         """Why this issue's queue label doesn't count, or None.
@@ -203,92 +185,14 @@ class Jira:
         """
         if "*" in self.config.get("trusted_accounts", []):
             return None
-        who = None
-        for entry in sorted(self._pages(f"issue/{key}/changelog", "values"), key=lambda e: int(e["id"])):
-            for item in entry["items"]:
-                if item["field"] == "labels":
-                    before, after = ((item.get(k) or "").split() for k in ("fromString", "toString"))
-                    if self.queue in after and self.queue not in before:
-                        who = entry.get("author") or {}
-        if who is None:
-            who = self._request("GET", f"issue/{key}", {"fields": "creator"})["fields"].get("creator") or {}
-        if self._allowed(who.get("accountId")):
+        i = self._read(key)
+        if i is None or "label_changes" not in i:
+            raise Refused(f"read {key} and its changelog from Jira first, and save it with its "
+                          "`label_changes` with `factory/bin/job jira`")
+        who = i["creator"]
+        for c in sorted(i["label_changes"], key=lambda c: c["created"]):
+            if self.queue in _labels(c["to"]) and self.queue not in _labels(c["from"]):
+                who = c["by"]
+        if self._allowed(who["id"], i["me"]):
             return None
-        return (f"{who.get('displayName', 'an unknown account')} ({who.get('accountId')}) added the "
-                f"{self.queue} label and isn't in jira.trusted_accounts")
-
-    def comment(self, key, body, factory=True):
-        text = to_wiki(body)
-        self._request("POST", f"issue/{key}/comment",
-                      body={"body": clip(f"{MARKER}\n\n{text}" if factory else text)})
-
-    def label(self, key, add=(), remove=()):
-        ops = [{"add": l} for l in add] + [{"remove": l} for l in remove]
-        self._request("PUT", f"issue/{key}", body={"update": {"labels": ops}})
-
-    def create(self, title, body):
-        return self._request("POST", "issue", body={"fields": {
-            "project": {"key": self.project}, "summary": title, "description": clip(to_wiki(body)),
-            "issuetype": {"name": self.config.get("issue_type", "Task")}, "labels": [self.queue],
-        }})["key"]
-
-    def pr_opened(self, key, pr_url):
-        self.comment(key, f"### Factory: needs a human\n\nThe pull request is ready to review: {pr_url}")
-
-    def finish(self, key, pr_url):
-        """Jira doesn't see the merge, so say so and move the issue to done_status."""
-        self.comment(key, f"### Factory: merged\n\n{pr_url}")
-        done = self.config.get("done_status")
-        if not done:
-            return
-        options = self._request("GET", f"issue/{key}/transitions")["transitions"]
-        match = [t for t in options if t["to"]["name"].lower() == done.lower()]
-        if not match:
-            if self.fetch(key)["status"].lower() == done.lower():
-                return
-            raise Refused(f"{key} has no transition to {done!r}; it can go to: "
-                          + (", ".join(t["to"]["name"] for t in options) or "nothing"))
-        self._request("POST", f"issue/{key}/transitions", body={"transition": {"id": match[0]["id"]}})
-
-
-def clip(text):
-    return text if len(text) <= MAX_TEXT else text[:MAX_TEXT] + "\n\n(cut: too long for Jira)"
-
-
-def _inline(text):
-    """One line of Markdown → wiki markup. Braces and brackets are markup in Jira, so escape them."""
-    escape = lambda s: re.sub(r"([{}\[\]])", r"\\\1", s)
-    out, last = [], 0
-    for m in re.finditer(r"`([^`]+)`|\[([^\]]+)\]\((https?://[^)\s]+)\)|\*\*(.+?)\*\*", text):
-        out.append(escape(text[last:m.start()]))
-        if m[1]:
-            out.append("{{" + escape(m[1]) + "}}")
-        elif m[2]:
-            out.append(f"[{escape(m[2]).replace('|', ' ')}|{m[3]}]")
-        else:
-            out.append(f"*{_inline(m[4])}*")
-        last = m.end()
-    return "".join(out) + escape(text[last:])
-
-
-def to_wiki(markdown):
-    """The Markdown the factory's files use, as Jira wiki markup."""
-    out, fence = [], None
-    for line in markdown.splitlines():
-        if line.lstrip().startswith("```"):
-            fence = None if fence else "{noformat}"
-            out.append("{noformat}")
-        elif fence:
-            out.append(line.replace("{noformat}", "{ noformat }"))
-        elif m := re.match(r"(#{1,6}) +(.*)", line):
-            out.append(f"h{len(m[1])}. {_inline(m[2])}")
-        elif m := re.match(r"( *)([-*+]|\d+[.)]) +(.*)", line):
-            mark = "*" if m[2] in "-*+" else "#"
-            out.append(f"{mark * (len(m[1]) // 2 + 1)} {_inline(m[3])}")
-        elif m := re.match(r"> ?(.*)", line):
-            out.append(f"bq. {_inline(m[1])}" if m[1].strip() else "")
-        else:
-            out.append(_inline(line))
-    if fence:
-        out.append("{noformat}")
-    return "\n".join(out)
+        return f"{who['name']} ({who['id']}) added the {self.queue} label and isn't in jira.trusted_accounts"

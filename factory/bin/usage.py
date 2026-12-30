@@ -35,7 +35,7 @@ LEAD_MS = 120_000  # the orchestrator's calls that led to `job create` come just
 
 ROUND = re.compile(r"\b(?:build|review|final) round:?\s*(\d+)", re.I)
 SCRIPT = re.compile(r"factory/bin/(?:job|gate|route)\b")
-TARGET = re.compile(r"factory/bin/(?:job\s+(?:create|advance|answer|approve|merge|feedback|reject|agents|sync)"
+TARGET = re.compile(r"factory/bin/(?:job\s+(?:create|updated|advance|answer|approve|merge|feedback|reject|agents|sync)"
                     r"|gate|route)\s+[\\\"']*([\w-]+)")
 FOLDER = re.compile(r"factory/jobs/([\w-]+)")
 

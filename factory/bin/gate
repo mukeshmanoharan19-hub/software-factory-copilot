@@ -13,7 +13,6 @@ branch modifies or deletes a file matching config.json `protected_paths`
 
 import fnmatch
 import json
-import os
 import subprocess
 import sys
 import time
@@ -24,7 +23,6 @@ FACTORY = REPO / "factory"
 CONFIG = json.loads((FACTORY / "config.json").read_text())
 CHECKS = FACTORY / "checks.sh"
 TAIL = 80
-SECRETS = {"JIRA_EMAIL", "JIRA_API_TOKEN"}
 
 
 def die(msg):
@@ -54,10 +52,8 @@ def protected_changes(worktree):
 
 
 def run_checks(worktree):
-    # The branch's code runs here, and it has no business with the factory's own credentials.
-    env = {k: v for k, v in os.environ.items() if k not in SECRETS}
     start = time.monotonic()
-    res = subprocess.run(["bash", str(CHECKS)], cwd=worktree, env=env, capture_output=True, text=True)
+    res = subprocess.run(["bash", str(CHECKS)], cwd=worktree, capture_output=True, text=True)
     return res.returncode, res.stdout + res.stderr, int(time.monotonic() - start)
 
 

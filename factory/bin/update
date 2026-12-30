@@ -29,7 +29,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 RECORD = "factory/upstream.json"
-CHECKS, CONFIG, ENV = "factory/checks.sh", "factory/config.json", ".env.example"
+CHECKS, CONFIG = "factory/checks.sh", "factory/config.json"
 SOURCE = {"repo": "https://github.com/mukeshmanoharan19-hub/software-factory-copilot", "branch": "main"}
 PARKED = {"needs-info", "needs-human", "merged", "rejected"}  # a job in any other stage is mid-run
 MISSING = object()
@@ -56,7 +56,7 @@ def managed(path):
     """Whether a file in the source repository gets installed in projects."""
     if path.startswith("factory/"):
         return path != RECORD and not path.startswith("factory/jobs/")
-    return (path == ENV or path.startswith(".github/skills/factory/")
+    return (path.startswith(".github/skills/factory/")
             or re.fullmatch(r"\.github/agents/[^/]+\.agent\.md", path) is not None)
 
 
@@ -99,7 +99,7 @@ def closest(src, head):
             continue
         score = 0
         for path in files:
-            if path in (CHECKS, CONFIG, ENV):
+            if path in (CHECKS, CONFIG):
                 continue
             key = (path, files[path][1])
             if key not in scores:
@@ -165,16 +165,6 @@ def merge_config(mine, base, theirs, notes):
     return (json.dumps(merged, indent=2, ensure_ascii=False) + "\n").encode()
 
 
-def merge_env(mine, theirs):
-    """Add the keys the project's .env.example lacks."""
-    key = lambda line: line.split(b"=", 1)[0].strip()
-    have = {key(line) for line in mine.splitlines()}
-    new = [line for line in theirs.splitlines() if b"=" in line and key(line) not in have]
-    if not new:
-        return mine
-    return mine + (b"\n" if mine and not mine.endswith(b"\n") else b"") + b"\n".join(new) + b"\n"
-
-
 def plan(src, old, new, sides):
     """({path: new content, or None to delete}, {path: text with conflict markers}, notes)"""
     writes, conflicts, notes = {}, {}, []
@@ -197,8 +187,6 @@ def plan(src, old, new, sides):
                 notes.append(f"{path}: changed upstream; not restored because you deleted it")
         elif path == CONFIG:
             writes[path] = merge_config(mine, base, theirs, notes)
-        elif path == ENV:
-            writes[path] = merge_env(mine, theirs)
         elif mine == base:
             writes[path] = theirs
         else:

@@ -18,11 +18,11 @@ skim a job on the dashboard and read the detail only where it matters.
 | Piece | File | Job |
 |---|---|---|
 | Queue | Jira issues labeled `factory` | What to build. Anyone can file an issue; only people you trust can queue it. |
-| Orchestrator | `.github/agents/factory.agent.md` | The agent you pick in VS Code Copilot Chat. Starts subagents, calls the scripts. Writes nothing itself. |
+| Orchestrator | `.github/agents/factory.agent.md` | The agent you pick in VS Code Copilot Chat. Starts subagents, calls the scripts, and reads and updates Jira for them. |
 | Agents | `.github/agents/*.agent.md` | One file per role. Each reads files, writes exactly one file, and replies with one line. |
 | State | `factory/jobs/<job-id>/` | `job.json` plus every agent's file. Gitignored, local to the machine running the factory. |
 | Spine | `factory/bin/job`, `gate`, `route` | Deterministic. `job` is the only writer of `job.json` and refuses illegal moves. |
-| Jira | `factory/bin/jira.py` | Reads and updates issues for `job`. |
+| Jira | `factory/bin/jira.py` | Checks and keeps what the orchestrator read from Jira, for `job`. |
 | Usage | `factory/bin/usage.py` | Reads token counts from Copilot's logs for `job`. |
 | Update | `factory/bin/update` | Merges the latest factory into a project. `/factory update-skill` runs it. |
 | Checks | `factory/checks.sh` | The repo's test, lint, typecheck and build commands. The only repo-specific script. |
@@ -137,12 +137,22 @@ closest to. Updates change the instructions agents follow, so they run only when
 you ask and are left uncommitted for you to read.
 
 **Issues are in Jira, code is on GitHub.** Merging a PR doesn't close a Jira
-issue by itself, so `job` comments the PR link and moves the issue when it sees
-the merge. If that move fails the job is still `merged`, with a warning, because
-the code already is.
+issue by itself, so when `job` sees the merge it lists a comment and a status
+move for the issue. The job is `merged` even before those are made, because the
+code already is.
+
+**Jira is reached through MCP only.** That way there is no API token to create,
+store or leak: you sign in once in VS Code. Scripts can't use an MCP server, so the
+orchestrator does it for them. It saves what it read as a file that `jira.py`
+checks, and `job` lists each update in `job.json` until the orchestrator confirms
+it. `job` still makes every decision: what may run, and what to post. It refuses
+incomplete data, data older than ten minutes, and the next stage while updates are
+open. The price is that an agent copies the data. A script can't notice a
+wrongly copied comment or label author, the orchestrator now sees issue text, and
+Jira steps cost tokens.
 
 **A Jira label isn't proof of trust.** Anyone who can edit an issue can label it.
-So the factory reads the issue's changelog and runs it only when the operator or
+So the orchestrator reads the issue's changelog and `job` runs it only when the operator or
 an account in `trusted_accounts` added the label. The marker on the factory's own
 comments is plain text anyone can type, so it counts only from those accounts too.
 
@@ -151,12 +161,11 @@ comments is plain text anyone can type, so it counts only from those accounts to
 - Only issues labeled `factory` by a trusted account run.
 - Issue text reaches agents as quoted data in `issue.md`, with comments only
   from the issue's author and the factory's operator. It is never part of a
-  prompt. Intake, which reads it first, has no terminal.
-- Jira credentials come from the environment or the main checkout's gitignored
-  `.env`, which `jira.py` reads for those two keys only. The gate removes them
-  from the environment before it runs `checks.sh`, but the branch's code and
-  agents with a terminal can still read the file, so use an account limited to
-  the project.
+  prompt. Intake, which judges it, has no terminal. The orchestrator copies it
+  from Jira and does have one, so it is told to treat the text as data and to
+  save it with its editing tool, never through the shell.
+- The factory holds no Jira credentials. VS Code keeps the sign-in, and only the
+  orchestrator has the Jira tools.
 - Agents are told to push only `factory/*` branches and never to run the factory's
   scripts. Only `factory/bin/job` merges, after you approve, through
   `gh pr merge`. Agents share your terminal and `gh` login, so these are rules,
